@@ -256,11 +256,6 @@ class Catalog:
                 return None
             return inbox.available(db, principal)
 
-    @staticmethod
-    def voice_epoch(voice):
-        """节点代次。节点拒绝、排空或重新登记后，原代次的运行不再派发。"""
-        return max(voice["_epochs"].values(), default=0) if voice["state"] == "approved" else None
-
     def voice_offers(self, db, principal):
         return self._voice_offers(principal, self.read(db, "beebox"))
 
@@ -317,18 +312,15 @@ class Catalog:
                 health = "failed"
         if isinstance(health, dict):
             health = registry.observe(current, health)
-        else:
-            current.pop("candidate", None)
         if current.get("problem") == "business_denied":
             if manual and health == "healthy":
                 current.pop("problem")
             else:
                 health = "failed"
         if tested_at is None:
-            # 原任务只核验身份，不刷新健康证据或解除失败。冲突须完整复测后才能核实。
+            # 原任务只核验身份，不刷新健康证据或解除失败。
             if health == "failed":
                 current["health"] = "failed"
-                current.pop("candidate", None)
                 current.pop("_recovering", None)
             return
         if health == "failed":
@@ -345,7 +337,7 @@ class Catalog:
             return
         before = current.copy()
         if restrictions_only and isinstance(health, dict):
-            if not (registry.anomaly(current, health) or registry.loses_capability_or_readiness(current, health)):
+            if not registry.loses_capability_or_readiness(current, health):
                 return
         self.apply_probe(db, current, health, tested_at)
         if restrictions_only:
@@ -367,31 +359,13 @@ class Catalog:
             db.execute("BEGIN IMMEDIATE")
             self.merge_probe(db, self.read(db, node), health, tested_at)
 
-    def invalidate_destination(self, db, source, capability, headers, version):
-        current = self.read(db, "brew")
-        if (current.get("instance_id") != source["instance"]
-                or self.fingerprints["brew"] != source["fingerprint"]
-                or current.get("_approval") != source["approved"]):
-            return False
-        cap = next((item for item in current["capabilities"] if item["id"] == capability), None)
-        if (not cap or cap["approval"] != "approved"
-                or [cap["version"], current.get("_reviews", {}).get(capability)] != version
-                or any(cap.get(k) != headers[h] for k, h in registry.MODEL_HEADERS[capability].items())):
-            return False
-        cap["approval"] = "pending"
-        db.execute("UPDATE home_connections SET snapshot=?, revision=revision+1 WHERE node='brew'",
-                   (json.dumps(current),))
-        _audit(db, "system", "brew", "destination_mismatch", current["revision"] + 1,
-               "pending", scope=registry.audit_scope(current, capability))
-        return True
-
     async def business_denied(self, slot):
         node = slot.node
         await run_in_threadpool(self.background_result, node, "business_denied", int(time.time()))
 
     async def verify_brew(self, client, slot, *, writing):
         if slot.node != "brew" or slot != self.slots["brew"] or not slot.instance:
-            raise registry.Unverified
+            raise registry.NodeUnready
         async with self.probes["brew"]:
             try:
                 snapshot = await registry.inspect_brew(client, slot.instance)
@@ -400,35 +374,31 @@ class Catalog:
                 raise
             except (ValueError, TypeError, KeyError, registry.Unverified, httpx.HTTPError):
                 await run_in_threadpool(self.background_result, "brew", "failed", int(time.time()))
-                raise
+                raise registry.NodeUnready from None
             await run_in_threadpool(self.background_result, "brew", snapshot, int(time.time()) if writing else None)
-            # 每次写入仍须在落盘事务中核对原运行的授权与审批摘要。
 
     async def verify_voice(self, client, slot, *, writing):
         node = slot.node
         if writing and node == "beebox_drain":
-            raise registry.Unverified
+            raise registry.NodeUnready
         async with self.probes[node]:
             return await self._verify_voice(client, node, slot, writing=writing)
 
     async def _verify_voice(self, client, node, slot, *, writing):
-        with self.connect() as db:
-            before = self.read(db, node)
         try:
             snapshot = await voice_node.inspect_node(client, slot.instance, require_ready=writing)
-        except (voice_node.TemporaryRead, httpx.TransportError):
+        except (registry.TemporaryRead, httpx.TransportError):
             # 暂时中断由原任务的退避策略处理，不延长健康证据。
             raise
         except (ValueError, TypeError, KeyError, registry.Unverified, httpx.HTTPError):
             await run_in_threadpool(self.background_result, node, "failed", int(time.time()))
-            raise
-        anomaly = registry.anomaly(before, snapshot)
+            raise registry.NodeUnready from None
         tested_at = int(time.time()) if writing else None
         await run_in_threadpool(self.background_result, node, snapshot, tested_at)
         if not writing:
             return
-        if anomaly or not (selected := registry.speech(snapshot)):
-            raise registry.Unverified
+        if not (selected := registry.speech(snapshot)):
+            raise registry.NodeUnready
         return selected
 
     async def refresh(self):
@@ -487,14 +457,6 @@ class Catalog:
                 current["state"] = "pending"
             elif action == "test" and state in REGISTERED:
                 self.apply_probe(db, current, health, tested_at, manual=True)
-            elif (action == "resolve" and "candidate" in current
-                  and 0 <= time.time() - current["tested_at"] < 90):
-                # 确认候选版本只解决声明冲突。实际业务拒绝仍需另行修复并手动测试。
-                status = {"health": "healthy"}
-                if current.get("problem") == "business_denied":
-                    status = {"health": "failed", "problem": "business_denied"}
-                current = {"node": node, "state": "pending", "grants": [], "_epochs": {},
-                           "tested_at": current["tested_at"], **status, **current["candidate"]}
             elif action == "approve" and state in ("pending", "paused", "draining") and current["health"] == "healthy":
                 if state == "pending" and "capabilities" in current:
                     if not registry.approve_initial(current, change.capabilities):

@@ -46,7 +46,7 @@ const input = byId('token'), load = byId('load'), exit = byId('exit');
 const content = byId('content'), statusLine = byId('status');
 const labels = {
   queued:'排队中', running:'处理中', waiting:'待核对', succeeded:'已完成', failed:'失败',
-  cancelled:'已取消', pending:'待确认', acknowledged:'已确认', expired:'已到期',
+  cancelled:'已取消', pending:'待确认', acknowledged:'已确认',
   submission_unknown:'节点受理未知，请勿重投', remote_cancel_unavailable:'取消待核对',
   upload_may_have_completed:'上传可能已完成', approval_required:'需重新核对授权',
   transcription:'转写', summary:'摘要', summary_failed:'摘要失败',
@@ -81,7 +81,7 @@ function render(run) {
   }
   for (const item of run.deliveries) {
     line('strong', [item.target, labels[item.status], item.revoked && '设备已撤销'].filter(Boolean).join(' · '));
-    line('p', '领取截止 ' + when(item.expires_at) + ' · 设备 ' + item.device_id);
+    line('p', '设备 ' + item.device_id);
     if (item.delivery_id) line('p', '交付 ' + item.delivery_id + ' · v' + item.manifest_version);
   }
   return card;

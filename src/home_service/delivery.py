@@ -16,11 +16,12 @@ from pydantic import BaseModel, TypeAdapter, ValidationError
 from . import minutes, nas, operations, originals, transcription
 from .delivery_writer import DeliveryWriters, WriterRequest
 from .identity import bearer, current_device, is_current_admin
-from .inbox import FileId, InboxRoute, apply, empty_body
+from .inbox import FileId, InboxRoute, apply
 from .inbox_files import Rejected
 from .management import Identifier, management_page, read_form
 
-CLAIM_SECONDS = 7 * 86400
+# 成果一直保留到领取。契约里的 expires_at 固定为这个时间。
+NEVER = 253402300799
 MEDIA = {"transcript.md": "text/markdown", "subtitles.srt": "application/x-subrip"}
 
 
@@ -47,6 +48,8 @@ class Deliveries:
                 device_id TEXT NOT NULL, target TEXT NOT NULL, artifact_id TEXT NOT NULL UNIQUE,
                 expires_at INTEGER NOT NULL, receipt_id TEXT UNIQUE, approved_at REAL,
                 UNIQUE(run_id, manifest_version, device_id, target))""")
+            # 旧版的成果 7 天后不能再领取，一并放开。
+            db.execute("UPDATE home_original_deliveries SET expires_at=? WHERE expires_at<?", (NEVER, NEVER))
             db.execute("""CREATE INDEX IF NOT EXISTS original_recipient
                 ON home_original_deliveries(device_id, target)""")
             db.execute("""CREATE TABLE IF NOT EXISTS home_delivery_parts (
@@ -59,7 +62,7 @@ class Deliveries:
                 primary_role TEXT NOT NULL)""")
 
             # H06 在成功事务把 next_check 写为当时的时间戳（无延迟）。
-            # 只补原设备已成功的成果，不重新派单、补发通知或延长期限。
+            # 只补原设备已成功的成果，不重新派单或补发通知。
             legacy = db.execute("""SELECT p.*, a.next_check FROM home_inbox_plans p
                 JOIN home_transcription_runs USING(run_id)
                 JOIN home_transcription_attempts a USING(run_id,attempt)
@@ -115,7 +118,7 @@ class Deliveries:
         """与转写成果及运行成功状态共用一个写事务。只为原提交者封存，不授予新访问权。"""
         parts = [(role, len(content), hashlib.sha256(content).hexdigest()) for role, content in files.items()]
         return self.attach(db, row["run_id"], row["device_id"], row["target"],
-                           int(completed_at) + CLAIM_SECONDS, parts)
+                           NEVER, parts)
 
     @staticmethod
     def attach(db, run_id, device, target, expiry, parts, *, approved_at=None):
@@ -152,14 +155,12 @@ class Deliveries:
                 deliveries = db.execute("""SELECT d.*, u.expires_at=0 AS revoked
                     FROM home_original_deliveries d JOIN home_devices u ON u.device_id=d.device_id
                     WHERE run_id=? ORDER BY d.rowid""", (row["run_id"],)).fetchall()
-                items = [{**summary(d), "device_id": d["device_id"], "expires_at": d["expires_at"],
+                items = [{**summary(d), "device_id": d["device_id"],
                           "revoked": bool(d["revoked"])} for d in deliveries]
                 if row["operation"] == "inbox.store" and not any(d["approved_at"] is None for d in deliveries):
                     # 原样收件由领取端首次列举时登记，不因管理查询创建交付或授权。
-                    expiry = int(row["accepted_at"]) + CLAIM_SECONDS
-                    items.insert(0, {"device_id": row["device_id"], "target": row["target"], "expires_at": expiry,
-                                     "revoked": bool(row["revoked"]),
-                                     "status": "expired" if expiry <= time.time() else "pending"})
+                    items.insert(0, {"device_id": row["device_id"], "target": row["target"],
+                                     "revoked": bool(row["revoked"]), "status": "pending"})
                 runs.append({**entry, "app": row["app"], "target": row["target"], "operation": row["operation"],
                              "accepted_at": row["accepted_at"], "deliveries": items})
             return {"runs": runs}
@@ -195,8 +196,6 @@ class Deliveries:
         row = db.execute(self.visible + condition, (user.device_id, user.app, artifact_id or delivery_id)).fetchone()
         if not row:
             raise Rejected()
-        if artifact_id:
-            require_unexpired(row["expires_at"])
         return row
 
     def acknowledge(self, user, form, delivery_id):
@@ -207,23 +206,10 @@ class Deliveries:
                 raise Rejected(409, "DELIVERY_MISMATCH")
             receipt = row["receipt_id"]
             if not receipt:
-                require_unexpired(row["expires_at"])
                 receipt = uuid.uuid4().hex
                 db.execute("UPDATE home_original_deliveries SET receipt_id=? WHERE delivery_id=?",
                            (receipt, delivery_id))
             return {**body, "receipt_id": receipt}
-
-    def renew(self, user, delivery_id):
-        """只有原提交设备可以为自己未确认的交付重新计时。另行授权的再交付由管理员决定期限。"""
-        with self.store.transaction() as db:
-            row = self.lookup(db, user, delivery_id=delivery_id)
-            if row["approved_at"] is not None:
-                raise Rejected()
-            if row["receipt_id"]:
-                raise Rejected(409, "ALREADY_ACKNOWLEDGED")
-            expiry = int(time.time()) + CLAIM_SECONDS
-            db.execute("UPDATE home_original_deliveries SET expires_at=? WHERE delivery_id=?", (expiry, delivery_id))
-            return summary(self.lookup(db, user, delivery_id=delivery_id))
 
     def download(self, user, artifact_id):
         files = self.inbox.files
@@ -271,15 +257,12 @@ class Deliveries:
         with self.store.transaction(write=False) as db:
             authorize(db)
             part = minutes.transcript(db, run_id)
-            deadline = part["completed_at"] + CLAIM_SECONDS
-            require_unexpired(deadline)
 
         def chunks():
             for offset in range(0, part["size"], 256 * 1024):
                 try:
                     with self.store.transaction(write=False) as db:
                         authorize(db)
-                        require_unexpired(deadline)
                 except Rejected:
                     return
                 yield part["content"][offset:offset + 256 * 1024]
@@ -357,7 +340,6 @@ class Deliveries:
                 raise Rejected(409, "DELIVERY_MISMATCH")
             if row["operation"] != "inbox.store":
                 return summary(self.redirect_transcript(db, row, form))
-            require_unexpired(int(row["accepted_at"]) + CLAIM_SECONDS)
             return summary(self.register(db, row, form.device_id, form.target, owner=None))
 
     def redirect_transcript(self, db, row, form):
@@ -366,7 +348,6 @@ class Deliveries:
             (row["run_id"], row["device_id"], row["target"])).fetchone()
         if not source:
             raise Rejected()
-        require_unexpired(source["expires_at"])
         saved = db.execute("""SELECT * FROM home_original_deliveries
             WHERE run_id=? AND device_id=? AND target=? AND manifest_version=1""",
             (row["run_id"], form.device_id, form.target)).fetchone()
@@ -396,7 +377,7 @@ class Deliveries:
         return db.execute("""INSERT INTO home_original_deliveries
             (delivery_id, run_id, manifest_version, device_id, target, artifact_id, expires_at, approved_at)
             VALUES (?, ?, 1, ?, ?, ?, ?, ?) RETURNING *""",
-            (uuid.uuid4().hex, *key, artifact_id, int(row["accepted_at"]) + CLAIM_SECONDS,
+            (uuid.uuid4().hex, *key, artifact_id, NEVER,
              None if owner else time.time())).fetchone()
 
     def claim(self, user, delivery_id):
@@ -414,15 +395,9 @@ class Deliveries:
             return manifest(db, self.lookup(db, user, delivery_id=delivery["delivery_id"]))
 
 
-def require_unexpired(expires_at):
-    if expires_at <= time.time():
-        raise Rejected(410, "ARTIFACT_EXPIRED")
-
-
 def summary(row):
     fields = {key: row[key] for key in ("run_id", "delivery_id", "target", "manifest_version")}
-    status = "expired" if row["expires_at"] <= time.time() else "pending"
-    return {**fields, "status": "acknowledged" if row["receipt_id"] else status}
+    return {**fields, "status": "acknowledged" if row["receipt_id"] else "pending"}
 
 
 def publication(db, row):
@@ -437,7 +412,6 @@ def publication(db, row):
 
 
 def manifest(db, row):
-    require_unexpired(row["expires_at"])
     expiry = datetime.fromtimestamp(row["expires_at"], UTC).isoformat().replace("+00:00", "Z")
     if row["operation"] != "inbox.store":
         parts = db.execute("""SELECT * FROM home_delivery_parts WHERE delivery_id=? ORDER BY role DESC""",
@@ -517,11 +491,6 @@ def mount_delivery(root, admin_app, device_app, inbox):
     @device.post("/deliveries/{delivery_id}/ack", dependencies=fixed)
     async def acknowledge(request: Request, delivery_id: str):
         return await apply(request, Acknowledgement, deliveries.acknowledge, delivery_id)
-
-    @device.post("/deliveries/{delivery_id}/renew", dependencies=fixed)
-    async def renew(request: Request, delivery_id: str):
-        await empty_body(request)
-        return await run_in_threadpool(deliveries.renew, request.state.principal, delivery_id)
 
     @device.get("/deliveries/{delivery_id}/result", dependencies=fixed)
     def claim(request: Request, delivery_id: str):

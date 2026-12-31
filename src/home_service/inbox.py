@@ -210,6 +210,7 @@ class Inbox:
 
             transcription.migrate(db)
             operations.migrate(db)
+            recovery.migrate(db)
             existing = {column["name"] for column in db.execute("PRAGMA table_info(home_inbox_plans)")}
             for column, definition in (("operation", "TEXT NOT NULL DEFAULT 'inbox.store'"),
                                        ("archive_state", "TEXT"), ("payload", "TEXT"),

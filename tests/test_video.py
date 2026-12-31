@@ -35,6 +35,7 @@ def site(voice, monkeypatch):
             voice.calls.append("/v1/jobs")
             voice.bodies.append(json.loads(request.content))
             if voice.timeout == "/v1/jobs":
+                voice.timeout = None
                 raise httpx.ReadTimeout("synthetic")
             if voice.create_status != 201:
                 return httpx.Response(voice.create_status, json={"error_code": "UNSUPPORTED_URL", "stage": "request"})
@@ -138,31 +139,49 @@ def test_offer_matches_offline_contract(site, admin, beer, name):
 
 
 TABLES = ["home_transcription_attempts", "home_essay_attempts", "home_jobs", "home_article_steps", "home_link_video"]
+IDLE = {"home_essay_attempts": "queued", "home_jobs": "queued"}
+
+
+@pytest.mark.parametrize("table", TABLES)
+def test_upgrade_releases_runs_stopped_for_manual_checking(identities, tmp_path, table):
+    managed()
+    with sqlite3.connect(tmp_path / "home.sqlite3") as db:
+        extra = {"home_transcription_attempts": {"step_request_id": "k"}}.get(table, {})
+        for run, reason in (("a", "submission_unknown"), ("b", "remote_cancel_unavailable")):
+            values = {"run_id": run, "attempt": 1, "state": "waiting", "reason": reason,
+                      **{key: value + run for key, value in extra.items()}}
+            db.execute(f"INSERT INTO {table}({','.join(values)}) VALUES ({','.join('?' * len(values))})",
+                       tuple(values.values()))
+    managed()
+    with sqlite3.connect(tmp_path / "home.sqlite3") as db:
+        assert db.execute(f"SELECT state,retryable FROM {table} ORDER BY run_id").fetchall() == [
+            ("failed", 1), ("cancelled", 0)]
 
 
 @pytest.mark.parametrize("table", TABLES)
 @pytest.mark.parametrize("state,reason,job,resumed", [
     ("waiting", "node_unverified", "j1", True), ("failed", "read_interrupted", "j1", True),
-    ("waiting", "submission_unknown", None, False), ("waiting", "submission_unknown", "j1", False),
-    ("waiting", "approval_required", "j1", False), ("failed", "transcription_failed", "j1", False)])
-def test_every_operation_resumes_only_known_jobs(identities, tmp_path, table, state, reason, job, resumed):
+    ("waiting", "node_unverified", None, True), ("waiting", "approval_required", "j1", True),
+    ("failed", "submission_unknown", None, False), ("cancelled", "remote_cancel_unavailable", "j1", False),
+    ("failed", "transcription_failed", "j1", False)])
+def test_every_operation_resumes_after_node_returns(identities, tmp_path, table, state, reason, job, resumed):
     path = tmp_path / "home.sqlite3"
     managed()
     with sqlite3.connect(path) as db:
         db.execute("""INSERT INTO home_inbox_plans(plan_id,device_id,app,target,offer_revision,size,sha256,expires,
-            digest,run_id,accepted_at) VALUES ('p','d','beer','work','o',1,'s',0,'x','r',?)""", (time.time() - 600,))
+            digest,run_id,accepted_at) VALUES ('p','d','beer','work','o',1,'s',0,'x','r',?)""", (time.time() - 30 * 86400,))
         extra = {"home_transcription_attempts": {"step_request_id": "k"},
                  "home_article_steps": {"step": "collect"}, "home_link_video": {"step": "transcription"}}.get(table, {})
         for attempt, fields in ((1, dict(state="failed", reason="read_interrupted", job_id="old")),
                                 (2, dict(state=state, reason=reason, job_id=job))):
-            values = {"run_id": "r", "attempt": attempt, "next_check": time.time() - 200, **fields, **extra}
+            values = {"run_id": "r", "attempt": attempt, "next_check": time.time() - 4000, **fields, **extra}
             if "step_request_id" in values:
                 values["step_request_id"] += str(attempt)
             db.execute(f"INSERT INTO {table}({','.join(values)}) VALUES ({','.join('?' * len(values))})",
                        tuple(values.values()))
         recovery.resume(db)
         rows = db.execute(f"SELECT state,job_id FROM {table} ORDER BY attempt").fetchall()
-        assert rows == [("failed", "old"), ("running" if resumed else state, job)]
+        assert rows == [("failed", "old"), (state if not resumed else "running" if job else IDLE.get(table, "pending"), job)]
 
 
 def test_platform_subtitles_only_when_requested(site, admin, beer):
@@ -184,8 +203,8 @@ def test_mismatched_source_is_never_delivered(site, admin, beer, field, value):
         until(client, beer, run, lambda _: "/v1/jobs/job-42" in site.calls)
         site.source[field] = value
         site.status = "succeeded"
-        state = until(client, beer, run, lambda r: r["status"] == "waiting")
-        assert state["reason"] == "node_unverified"
+        state = until(client, beer, run, lambda r: r["status"] == "failed")
+        assert state["reason"] == "result_invalid"
         assert not client.get("/v1/deliveries", headers=beer).json()["deliveries"]
 
 
@@ -220,19 +239,13 @@ def test_video_without_speech_is_reported(site, admin, beer):
         assert until(client, beer, run, lambda r: r["status"] == "failed")["reason"] == "no_speech"
 
 
-def test_unknown_acceptance_is_never_resubmitted_by_restart_or_recheck(site, admin, beer, monkeypatch):
-    site.timeout = "/v1/jobs"
+@pytest.mark.parametrize("accepted", [False, True])
+def test_lost_acceptance_adopts_known_job_or_sends_again(site, admin, beer, accepted):
+    site.timeout, site.accepted, site.status = "/v1/jobs", accepted, "succeeded"
     with managed() as client:
         run = start(client, admin, beer)
-        until(client, beer, run, lambda r: r["status"] == "waiting")
-    monkeypatch.setattr(recovery, "INTERVAL", 0)
-    site.timeout = None
-    with managed() as client:
-        assert client.post(run["status_url"] + "/recheck", headers=beer).json()["reason"] == "submission_unknown"
-        recovery.sweep(client.app.state.inbox)
-        time.sleep(.5)
-        assert client.get(run["status_url"], headers=beer).json()["reason"] == "submission_unknown"
-        assert site.calls.count("/v1/jobs") == 1
+        until(client, beer, run, lambda r: r["status"] == "succeeded")
+        assert site.calls.count("/v1/jobs") == (1 if accepted else 2)
 
 
 def test_restart_continues_known_job(site, admin, beer):
@@ -284,19 +297,15 @@ def test_cancelled_run_is_not_resumed(site, admin, beer, tmp_path):
         assert client.post(run["status_url"] + "/recheck", headers=beer).json() == cancelled
 
 
-def test_only_original_device_renews_unacknowledged_delivery(site, admin, beer, identities, tmp_path):
-    other = bearer(identities.approve_device(admin, app="beer", targets=["work"]))
+def test_old_deadline_is_lifted_on_upgrade(site, admin, beer, tmp_path):
     site.status = "succeeded"
     with managed() as client:
         run = start(client, admin, beer)
         until(client, beer, run, lambda r: r["status"] == "succeeded")
-        with sqlite3.connect(tmp_path / "home.sqlite3") as db:
-            db.execute("UPDATE home_original_deliveries SET expires_at=1")
+    with sqlite3.connect(tmp_path / "home.sqlite3") as db:
+        db.execute("UPDATE home_original_deliveries SET expires_at=1")
+    with managed() as client:
         [item] = client.get("/v1/deliveries", headers=beer).json()["deliveries"]
-        url = "/v1/deliveries/" + item["delivery_id"]
-        assert item["status"] == "expired" and client.get(url + "/result", headers=beer).status_code == 410
-        assert client.post(url + "/renew", headers=other).status_code == 403
-        assert client.post(url + "/renew", headers=beer).json()["status"] == "pending"
-        manifest = client.get(url + "/result", headers=beer).json()
-        assert ack(client, beer, manifest).status_code == 200
-        assert client.post(url + "/renew", headers=beer).status_code == 409
+        assert item["status"] == "pending"
+        manifest = client.get("/v1/deliveries/" + item["delivery_id"] + "/result", headers=beer).json()
+        assert manifest["expires_at"] == "9999-12-31T23:59:59Z"

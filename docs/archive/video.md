@@ -23,11 +23,11 @@
 - 试算、确认、提交和查询的顺序与[研究短文](essay.md)相同，不上传文件。链接不受支持时返回 400 `UNSUPPORTED_LINK`，站点暂不可用时返回 409 `PLATFORM_UNAVAILABLE`。不接受带端口、用户信息、分享文案或嵌套网址的输入，由客户端先取出链接。
 - `prefer_subtitles` 默认为 `false`，由节点本地识别。设为 `true` 时先用平台字幕，没有再本地识别。
 - 步骤固定为 `transcription`。`failed` 的原因包括 `link_rejected`、`video_unavailable`、`login_required`、`subtitles_unavailable`、`site_failed`、`download_failed`、`node_tool_missing`、`no_audio`、`file_too_large`、`no_speech` 和 `transcription_failed`。只有 `retryable=true` 时可重试，重试沿用原任务号。
-- 取消、受理未知和授权失效的处理与短文相同。临时故障见[自动续查](delivery.md#自动续查和重新核对)。
+- 取消、受理未知和授权失效的处理与短文相同。临时故障见[自动续查](delivery.md#出错后的处理)。
 
 ## 成果
 
-必需文件为 `source.json` 和 `transcript.md`，字幕 `subtitles.srt` 缺失时列入 `missing`。`source.json` 与清单 `source` 一致，含 `kind=link.url`、`content_kind=video`、原提交 `url`、`platform`、`title`、`author`、`duration_ms`、`text_source`、`part`、`part_title` 和 `verified=true`。`text_source` 为 `asr`、`platform_manual` 或 `platform_auto`。时长、分集可空，标题和作者最多 500 字。网关核对节点回传的链接和平台与提交一致，不一致时进入 `waiting/node_unverified`，不交付。
+必需文件为 `source.json` 和 `transcript.md`，字幕 `subtitles.srt` 缺失时列入 `missing`。`source.json` 与清单 `source` 一致，含 `kind=link.url`、`content_kind=video`、原提交 `url`、`platform`、`title`、`author`、`duration_ms`、`text_source`、`part`、`part_title` 和 `verified=true`。`text_source` 为 `asr`、`platform_manual` 或 `platform_auto`。时长、分集可空，标题和作者最多 500 字。网关核对节点回传的链接和平台与提交一致，不一致时为 `failed/result_invalid`，可以重试。
 
 ## 验证和回退
 

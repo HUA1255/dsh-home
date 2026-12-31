@@ -1,4 +1,4 @@
-"""内置业务操作。已配对设备可用全部操作，已受理的运行绑定受理时的节点、能力和去向。"""
+"""内置业务操作。已配对设备可用全部操作。运行绑定受理时的节点，型号以派出时为准。"""
 
 import json
 
@@ -39,7 +39,7 @@ def binding(db, inbox, name):
     for node in names:
         snapshot = catalog.read(db, node)
         if (snapshot["state"] != "approved" or snapshot["health"] != "healthy"
-                or not snapshot.get("instance_id") or snapshot.get("conflict")):
+                or not snapshot.get("instance_id")):
             return
         nodes[node] = {"instance": snapshot["instance_id"], "fingerprint": catalog.fingerprints[node],
                        "approved": snapshot["_approval"], "denial": snapshot.get("_denial")}
@@ -66,9 +66,6 @@ def binding(db, inbox, name):
     spec = _spec(name, module, template, caps, nodes, primary)
     if spec and hasattr(module, "unavailable"):
         spec["unavailable"] = module.unavailable(caps, spec["offer"])
-    if spec and name == "article.save" and "image.read" in approved and "image.read" not in caps:
-        # 仅就绪状态变化时，原完整授权仍覆盖纯采集。按当前身份、型号和审批代次重算完整摘要。
-        spec["full_digest"] = _spec(name, module, template, approved, nodes, primary)["offer_digest"]
     return spec
 
 
@@ -81,7 +78,7 @@ def _spec(name, module, template, caps, nodes, primary):
     models = {key: {header: caps[key][field] for field, header in registry.MODEL_HEADERS[key].items()}
               for key in caps.keys() & registry.MODEL_HEADERS.keys()}
     digest = _version(name, template, offer, nodes, versions, models)
-    return {"template": template, "offer": offer, "offer_digest": digest, "nodes": nodes, "models": models, "versions": versions}
+    return {"template": template, "offer": offer, "offer_digest": digest, "nodes": nodes, "models": models}
 
 
 def offers(db, inbox, user):
@@ -100,11 +97,7 @@ def offers(db, inbox, user):
 
 
 def current(db, inbox, row):
-    spec = binding(db, inbox, row["operation"])
-    if (spec and row["operation"] == "article.save" and "image.read" not in spec["models"]
-            and json.loads(row["payload"])["options"].get("read_images")):
-        return
-    return spec
+    return binding(db, inbox, row["operation"])
 
 
 def accept(db, inbox, row):
@@ -128,22 +121,6 @@ def model_headers(db, row, capability):
     return headers
 
 
-def invalidate_destination(db, inbox, row, capability):
-    """在记录节点拒绝的写事务内，仅将原受理时的该项审批转回待审。"""
-    saved = original(db, row)
-    headers = saved["models"].get(capability)
-    if not headers:
-        raise registry.Unverified
-    if "versions" not in saved:
-        # 早期快照只将审批代次记入摘要。无法证明匹配时不能撤销新审批。
-        live = binding(db, inbox, row["operation"])
-        if not live or live["offer_digest"] != saved["offer_digest"]:
-            return False
-        saved = live
-    return inbox.catalog.invalidate_destination(db, saved["nodes"]["brew"], capability,
-                                                headers, saved["versions"][capability])
-
-
 def node_slot(db, inbox, row, node):
     source = original(db, row)["nodes"].get(node)
     # 仅已受理的视频按原编号续查，待重试的写操作不能借用排空槽。
@@ -154,7 +131,7 @@ def node_slot(db, inbox, row, node):
     if (not source or not slot or source["instance"] != slot.instance
             or source["fingerprint"] != inbox.catalog.fingerprints[node]
             or inbox.catalog.read(db, node)["state"] not in ("pending", "approved", "paused", "draining")):
-        raise registry.Unverified
+        raise registry.NodeUnready
     return slot
 
 
@@ -169,10 +146,10 @@ def voice_slot(db, inbox, row):
 def authorized(db, inbox, row):
     from .transcription import device_allowed
 
-    spec = current(db, inbox, row)
-    if not spec or not device_allowed(db, row):
-        return False
-    # 节点、能力和去向须与受理时相同。只有读图的就绪状态变化时，完整摘要不变。
-    saved = original(db, row)
-    return bool({saved["offer_digest"], saved.get("full_digest")} - {None}
-                & {spec["offer_digest"], spec.get("full_digest")})
+    return bool(current(db, inbox, row)) and device_allowed(db, row)
+
+
+def adopt(db, inbox, row):
+    """派出时改用节点当前的型号和能力。受理后换模型不必重新提交。"""
+    if spec := current(db, inbox, row):
+        db.execute("UPDATE home_operation_runs SET snapshot=? WHERE run_id=?", (json.dumps(spec), row["run_id"]))

@@ -12,7 +12,6 @@ import logging
 import os
 import re
 import sqlite3
-import time
 import uuid
 
 import httpx
@@ -126,7 +125,7 @@ class ManagedNotifications:
             if not row:
                 return None
             try:
-                allowed = row["expires_at"] > time.time() and self.allowed(db, row)
+                allowed = self.allowed(db, row)
             except sqlite3.Error:
                 raise  # 存储故障由外层回滚并重试，尚未登记发送意图。
             except Exception as error:  # 授权异常只阻断本条，避免取消同组的转写和巡检。

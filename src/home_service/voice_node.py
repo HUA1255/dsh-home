@@ -7,7 +7,7 @@ from typing import Literal
 import httpx
 
 from . import registry
-from .registry import TemporaryRead, Unverified, check_read
+from .registry import Unverified, check_read
 
 
 async def inspect_node(client, instance, *, require_ready=True):
@@ -91,78 +91,33 @@ async def read_job(client, row, *, retry=False) -> JobState:
 
 
 def check_transcript(result):
-    # BeeBox 会另行规整任务全文的分段和标点空白。导出与段落仍须逐字一致。
-    text = result["text"]
-    if not isinstance(text, str) or not text.strip():
+    if not isinstance(result["text"], str) or not result["text"].strip():
         raise Unverified
-    expected = "".join(text.split())
-    for parts in (result["paragraphs"], result["segments"]):
-        if not isinstance(parts, list) or not parts:
-            raise Unverified
-        if any(not isinstance(p, dict) or not isinstance(p.get("text"), str) or not p["text"].strip()
-               for p in parts):
-            raise Unverified
-        if "".join(word for p in parts for word in p["text"].split()) != expected:
-            raise Unverified
 
 
-def stamp(seconds, *, milliseconds=False):
-    # BeeBox v1 先四舍五入到毫秒，Markdown 再取整秒。
-    if type(seconds) not in (int, float) or seconds < 0:
+def check_export(response, fmt):
+    """只确认导出能读、不是空的。Markdown 第一行是标题，不算内容。"""
+    if response.status_code != 200:
         raise Unverified
-    try:
-        total, fraction = divmod(round(seconds * 1000), 1000)
-    except (ValueError, OverflowError):
+    text = response.content.decode("utf-8")
+    if not (text.partition("\n")[2] if fmt == "md" else text).strip():
         raise Unverified
-    minutes, seconds = divmod(total, 60)
-    hours, minutes = divmod(minutes, 60)
-    clock = f"{hours:02}:{minutes:02}:{seconds:02}"
-    return f"{clock},{fraction:03}" if milliseconds else clock
 
 
-def speaker_name(part):
-    speaker = part.get("speaker")
-    if speaker is None:
-        return ""
-    if not isinstance(speaker, str):
-        raise Unverified
-    return f"说话人 {speaker}" if re.fullmatch("[0-9]+", speaker) else speaker
+async def find_job(client, known, matches):
+    """提交途中断线后，在节点最近的任务里找出已受理、home 还没登记的那一个。"""
+    response = check_read(await client.get("/v1/jobs"))
+    if response.status_code != 200:
+        return None
+    return next((checked_id(job["id"]) for job in response.json()["items"]
+                 if job["id"] not in known and matches(job)), None)
 
 
-def markdown_section(paragraph):
-    heading = f"## `{stamp(paragraph.get('start'))}`"
-    if name := speaker_name(paragraph):
-        heading += f" {name}"
-    return f"{heading}\n\n{paragraph['text']}"
-
-
-def subtitle(index, segment):
-    start = stamp(segment.get("start"), milliseconds=True)
-    end = stamp(segment.get("end"), milliseconds=True)
-    name = speaker_name(segment)
-    prefix = f"{name}: " if name else ""
-    text = segment["text"].replace("\r\n", "\n").replace("\r", "\n")
-    return f"{index}\n{start} --> {end}\n{prefix}{text}"
-
-
-def check_export(response, fmt, result):
-    # BeeBox v1 的标题取自文件名，不能证明导出的正文属于这次任务。
-    media_type = {"md": "text/markdown", "srt": "application/x-subrip"}[fmt]
-    headers = response.headers.get_list("content-type")
-    if (response.status_code != 200 or len(headers) != 1
-            or headers[0].partition(";")[0].strip().lower() != media_type
-            or (response.charset_encoding or "utf-8").lower() != "utf-8"):
-        raise Unverified
-    content = response.content.decode("utf-8").replace("\r\n", "\n").removesuffix("\n")
-    if fmt == "md":
-        title, _, content = content.partition("\n\n")
-        if not re.fullmatch(r"# \S[^\r\n]*", title):
-            raise Unverified
-        expected = "\n\n".join(markdown_section(p) for p in result["paragraphs"])
-    else:
-        expected = "\n\n".join(subtitle(i, s) for i, s in enumerate(result["segments"], 1))
-    if content != expected.rstrip("\n"):
-        raise Unverified
+def known_jobs(inbox):
+    with inbox.store.transaction(write=False) as db:
+        return {row[0] for row in db.execute("""SELECT job_id FROM home_jobs WHERE job_id IS NOT NULL
+            UNION SELECT job_id FROM home_link_video WHERE job_id IS NOT NULL
+            UNION SELECT job_id FROM home_transcription_attempts WHERE job_id IS NOT NULL""")}
 
 
 async def export(client, row, still_active):
@@ -180,7 +135,7 @@ async def export(client, row, still_active):
         still_active()
         try:
             response = check_read(await client.get(f"/v1/jobs/{job_id}/exports/{fmt}"))
-            check_export(response, fmt, result)
+            check_export(response, fmt)
         except (httpx.HTTPError, UnicodeDecodeError, Unverified):
             if fmt == "srt":
                 continue

@@ -8,7 +8,7 @@ from fastapi.concurrency import run_in_threadpool
 
 from . import node_access
 from .inbox_files import Rejected
-from .registry import MEDIA_FORMATS, Unverified, check_read
+from .registry import MEDIA_FORMATS, DestinationChanged, Unverified, check_read
 
 
 VERSION = 1
@@ -72,15 +72,6 @@ def checked_summary(response, job_id):
     return text.encode("utf-8")
 
 
-def destination_mismatch(inbox, row):
-    from . import operations, transcription
-
-    with inbox.store.transaction() as db:
-        operations.invalidate_destination(db, inbox, row, "text.summarize")
-        if transcription.active(db, row):
-            transcription.update(db, row, "waiting", reason="approval_required")
-
-
 async def process(inbox, row, slot):
     from . import operations, transcription
 
@@ -92,8 +83,7 @@ async def process(inbox, row, slot):
             await inbox.catalog.verify_brew(client, slot, writing=False)
             job = checked_job(check_read(await client.get(f"/v1/jobs/{job_id}")), expected=job_id)
             if job["status"] == "failed" and job.get("error_code") == "DESTINATION_MISMATCH":
-                await run_in_threadpool(destination_mismatch, inbox, row)
-                return
+                raise DestinationChanged
         elif row["state"] != "pending":
             raise Unverified
 
@@ -103,11 +93,12 @@ async def process(inbox, row, slot):
                 return
             await inbox.catalog.verify_brew(client, slot, writing=True)
             with inbox.store.transaction(write=False) as db:
-                headers = operations.model_headers(db, row, "text.summarize")
                 if not job_id:
                     text = transcript(db, row["run_id"])["content"].decode("utf-8")
             if not await run_in_threadpool(transcription.dispatch, inbox, row, "pending"):
                 return
+            with inbox.store.transaction(write=False) as db:
+                headers = operations.model_headers(db, row, "text.summarize")
             if job_id:
                 response = await client.post(f"/v1/jobs/{job_id}/retry", headers=headers)
             else:
@@ -115,8 +106,7 @@ async def process(inbox, row, slot):
                            "materials": [{"kind": "transcript", "content": text}]}
                 response = await client.post("/v1/jobs", headers=headers, json=payload)
             if response.status_code == 412:
-                await run_in_threadpool(destination_mismatch, inbox, row)
-                return
+                raise DestinationChanged
             job = checked_job(response, expected=job_id, created=not job_id)
             await run_in_threadpool(transcription.record, inbox, row, "running", job_id=job["id"])
             return

@@ -1,6 +1,6 @@
 # home 身份与本机管理授权
 
-旧协议已退役，历史记录见[只读历史](upgrade.md#只读历史)。独立 HTTPS 服务提供身份核验、[设备配对与撤销](pairing.md)和[连接管理与能力目录](catalog.md)。管理员在主机本地初始化。配对后可[原样收件](inbox.md)并[领取原件、确认交付](delivery.md)。批准受限语音实例后可[提交文件转写](transcription.md)。管理员从 `/manage/runs` 查看[转写交付与通知](delivery.md)。
+旧协议已退役，历史记录见[只读历史](upgrade.md#只读历史)。独立 HTTPS 服务提供身份核验、[设备配对与撤销](../docs/archive/pairing.md)和[连接管理与能力目录](../docs/archive/catalog.md)。管理员在主机本地初始化。配对后可[原样收件](../docs/archive/inbox.md)并[领取原件、确认交付](../docs/archive/delivery.md)。批准受限语音实例后可[提交文件转写](../docs/archive/transcription.md)。管理员从 `/manage/runs` 查看[转写交付与通知](../docs/archive/delivery.md)。
 
 ## 主机操作
 
@@ -20,7 +20,7 @@
 
 1. 核对 [Tailscale HTTPS](https://tailscale.com/docs/how-to/set-up-https-certificates) 和 MagicDNS 已启用，接受证书透明度日志会公开完整设备域名。核对 tailnet 访问规则只允许预期客户端访问 443。检查 `tailscale serve status`、`tailscale funnel status` 和本机监听，确认 443 与回环 8788 没有冲突。禁止启用 Funnel 或其他公网映射。
 2. 确认能访问或占用回环端口的本机进程都可信。[Serve](https://github.com/tailscale/tailscale/blob/main/ipn/ipnlocal/serve.go) 必须按实际连接覆盖 `X-Forwarded-Proto`。[Uvicorn](https://uvicorn.dev/settings/) 只信任来自 `127.0.0.1` 的转发头，无法区分同机进程。home 忽略代理身份头。配对申请和管理页面外壳可在 HTTPS 下匿名访问。读取管理数据和执行管理动作必须出示独立管理员凭据。
-3. 以服务账号登录图形会话，在独立部署的仓库根目录执行 `uv sync --frozen --no-dev`。将[用户级 LaunchAgent 模板](org.example.home-identity.plist)复制到该账号的 `~/Library/LaunchAgents/`，仅允许本人修改。分别替换 Uvicorn 可执行文件和已升级 SQLite 文件的绝对路径。模板关闭访问日志，只需 `HOME_DB_PATH`，不加载旧配置。独立工厂 `home_service.identity:create_managed_app` 要求已有完成身份升级的数据库，启动时会增建配对、目录、收件、转写、通知和交付所需的表。托管入口只运行一个进程，启动收件清理和独立的转写调度，不挂载旧业务路由，也不启动旧任务调度或旧健康轮询。模板不含节点配置，转写另按[节点预设](catalog.md)在受保护环境中配置。
+3. 以服务账号登录图形会话，在独立部署的仓库根目录执行 `uv sync --frozen --no-dev`。将[用户级 LaunchAgent 模板](org.example.home-identity.plist)复制到该账号的 `~/Library/LaunchAgents/`，仅允许本人修改。分别替换 Uvicorn 可执行文件和已升级 SQLite 文件的绝对路径。模板关闭访问日志，只需 `HOME_DB_PATH`，不加载旧配置。独立工厂 `home_service.identity:create_managed_app` 要求已有完成身份升级的数据库，启动时会增建配对、目录、收件、转写、通知和交付所需的表。托管入口只运行一个进程，启动收件清理和独立的转写调度，不挂载旧业务路由，也不启动旧任务调度或旧健康轮询。模板不含节点配置，转写另按[节点预设](../docs/archive/catalog.md)在受保护环境中配置。
 4. 在私人终端加载并检查监听。只有确认监听进程是本次启动的 Uvicorn，且仅绑定 `127.0.0.1:8788`，才继续。
 
    ```sh
@@ -58,7 +58,7 @@
 1. 从获准的 tailnet 客户端核对网关主机的完整 DNS 名、解析地址、证书链及主机名。禁止跳过证书检查或跟随重定向。检查两条 HTTPS 身份接口匿名和旧密钥均返回 `401`，旧路由 `/health`、`/recordings` 返回 `404`。确认其他机器无法直接访问 8788。
 2. 从私人终端通过 HTTPS 核验管理员，确认管理接口返回 `200`、角色为 `admin`，`home_id` 与主机本地 `IdentityStore` 读取的值一致，设备接口返回 `403`。按[只读历史](upgrade.md#只读历史)核对读取和拒绝场景。仅记录状态码和脱敏结论，勿保存域名、证书、路径或凭据。全部通过才标记启用。
 
-按[设备配对](pairing.md)和[能力目录](catalog.md)分别验收。正常停用前先[核对原样收件](inbox.md#存储验证和回退)。若入口不再可信，优先隔离它。关闭转发前先用 `tailscale serve status` 确认 HTTPS 443 的 `/` 仍指向 `http://127.0.0.1:8788`。目标不符就停止操作。[`off` 按路径删除配置](https://github.com/tailscale/tailscale/blob/main/cmd/tailscale/cli/serve_v2.go#L1484-L1515)，省略 `--set-path=/` 可能删除同端口的所有路径。如提示批量删除，明确回答 `n` 并停止，不要直接回车或使用 `--yes`。
+按[设备配对](../docs/archive/pairing.md)和[能力目录](../docs/archive/catalog.md)分别验收。正常停用前先[核对原样收件](../docs/archive/inbox.md#存储验证和回退)。若入口不再可信，优先隔离它。关闭转发前先用 `tailscale serve status` 确认 HTTPS 443 的 `/` 仍指向 `http://127.0.0.1:8788`。目标不符就停止操作。[`off` 按路径删除配置](https://github.com/tailscale/tailscale/blob/main/cmd/tailscale/cli/serve_v2.go#L1484-L1515)，省略 `--set-path=/` 可能删除同端口的所有路径。如提示批量删除，明确回答 `n` 并停止，不要直接回车或使用 `--yes`。
 
 ```sh
 tailscale serve --bg --https=443 --set-path=/ http://127.0.0.1:8788 off

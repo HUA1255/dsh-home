@@ -4,11 +4,11 @@
 
 ## 开启和批准
 
-1. 备份数据库和收件目录。使用单进程[独立 HTTPS 入口](identity.md)、[设备配对](pairing.md)及[原生节点登记](catalog.md)，只用受限业务身份。按[节点访问模式](node-access.md)单独验收实例、访问范围和管理隔离。
+1. 备份数据库和收件目录。使用单进程[独立 HTTPS 入口](../../deploy/identity.md)、[设备配对](pairing.md)及[原生节点登记](catalog.md)，只用受限业务身份。按[节点访问模式](node-access.md)单独验收实例、访问范围和管理隔离。
 2. 核准同一个 Brew 上的 `link.resolve` 和 `content.collect`，以及指定 BeeBox 的 `speech.transcribe`。后者必须接受 `media.direct`，仅能处理文件的节点不提供该操作。确认家庭语音服务可以按来源下载媒体、在本地转写，管理员已核对站点和节点出口。只接受 X 的 `video.twimg.com` 和小红书的 `*.xhscdn.com` 媒体地址。其他来源暂停核对。媒体重定向及目标限制由 [BeeBox 直接媒体下载器](https://github.com/HUA1255/beebox/blob/b9229af/backend/services/direct_media.py)执行。
 3. 两个节点和能力都批准后，已配对设备的目录里会出现 `link.organize`，列出可用平台、材料和目的地，不需要单独授权。
 
-小红书视频或混合笔记要求 Brew 的 `/v1/resolve` 在响应顶层提供实际选中笔记的 `note_id`。首次解析、临时媒体刷新、图文派单前（含重启续派、原号重试和原图过期重采）均核对该值、展开页作品号和提交页作品号。短链以展开页为准，刷新不能变更作品。缺少该证据的旧版响应及旧记录停止新派发和封存，显示 `waiting/node_unverified`。
+小红书视频或混合笔记要求 Brew 的 `/v1/resolve` 在响应顶层提供实际选中笔记的 `note_id`。首次解析、临时媒体刷新、图文派单前（含重启续派、原号重试和原图过期重采）均核对该值、展开页作品号和提交页作品号。短链以展开页为准，刷新不能变更作品。响应没有 `note_id` 时以展开页作品号为准，两者不一致为 `failed/result_invalid`。
 
 ## 试算、提交与查询
 
@@ -26,17 +26,17 @@
 - 展示计划原始链接、目标、保留期、按内容类型交付的文件和两项 `disclosures`。第一项为 `link.url` 与已批准站点。第二项为 `media.direct` 与“家庭语音服务（媒体下载与本地转写）”，有视频时将使用临时媒体地址、作品页、平台及可用的标题和作者。若用户未同意完整范围，停止提交。
 - 确认时 `POST /v1/plans/{plan_id}/confirm` 传 `{"plan_digest":"<原摘要>","approved":true}`。无需上传文件。将原试算请求加上 `plan_id` 和持久化的独立 `request_id` 后提交 `POST /v1/runs`。响应丢失按原号查询 `GET /v1/runs?request_id=…`。
 - 按 `poll_after_seconds` 续查 `GET /v1/runs/{run_id}`。解析时 `step=resolve`、`branches={}`。解析成功后 `branches.article` 和 `branches.video` 分别有 `status`、`step`、`attempt`、`retryable` 和可选 `reason`。图文依次为 `collect`、`images`，视频为 `transcription`，媒体重解析时为 `refresh`。无需执行的一支为 `skipped`，原因为 `no_video` 或 `no_article`。另一分支仍在执行时继续轮询，即使已看到某一支失败。整单成功时 `step=complete`。
-- 仅当顶层 `status=failed` 且 `retryable=true`，向 `POST /v1/runs/{run_id}/retry` 提交当前**顶层**尝试号，例如 `{"attempt":4}`。只重试失败步骤，旧尝试号返回 409。任一分支被取消后，即使另一支失败且可重试，整单也不能重试。临时读取故障按 1、2、4、8 秒退避后可手动续查。原图过期处理沿用[图文恢复规则](article.md#故障处理与回退)。视频任务明确返回可重试的下载网络错误或超时后，自动重解析一次原提交，平台、作品编号和类型一致才用新媒体发起新任务。再次失败需显式重试。旧任务保留，不删除或跨实例续查。
-- 受理不明进入 `waiting/submission_unknown`，来源或节点不符进入 `waiting/node_unverified`，设备撤销或节点审批失效进入 `waiting/approval_required`。核对原任务，不换号重发。取消用无正文的 `POST /v1/runs/{run_id}/cancel`。已发任务仍可能在远端运行，即使多次轮询超时已进入 `failed/read_interrupted`，取消时也会记录 `waiting/remote_cancel_unavailable` 并停止封存。
-- 若语音任务及结果的来源、编号和成功状态吻合，但全文为空串、片段和段落均为空数组，且 Markdown 只有标题、字幕为空，显示 `failed/no_speech` 和 `retryable=false`。提示“未识别到语音，请另选来源”。保留已核验的图文，不交付残缺版本，不自动重试。来源或导出矛盾仍按 `waiting/node_unverified` 核对。
-- 重新解析媒体时，已知原站访问限制为 `failed/site_restricted`，不会撤销 Brew 业务授权。其他 401 或 403 进入 `waiting/approval_required`，核对节点授权后再使用。
+- 仅当顶层 `status=failed` 且 `retryable=true`，向 `POST /v1/runs/{run_id}/retry` 提交当前**顶层**尝试号，例如 `{"attempt":4}`。只重试失败步骤，旧尝试号返回 409。任一分支被取消后，即使另一支失败且可重试，整单也不能重试。原图过期处理沿用[图文恢复规则](article.md#故障处理与回退)。视频任务明确返回可重试的下载网络错误或超时后，自动重解析一次原提交，平台、作品编号和类型一致才用新媒体发起新任务。再次失败需显式重试。旧任务保留，不删除或跨实例续查。
+- 断线、来源不符和取消见[出错后的处理](delivery.md#出错后的处理)。取消用无正文的 `POST /v1/runs/{run_id}/cancel`。
+- 视频没有可识别的语音或明确无法处理时，图文照常交付，`transcript.md` 和 `subtitles.srt` 列入 `missing`，视频分支的 `reason` 写明原因。单独的视频没有语音时为 `failed/no_speech`，不能重试。正文或文字稿里的临时媒体地址会被去掉。
+- 重新解析媒体时，已知原站访问限制为 `failed/site_restricted`，不会撤销 Brew 业务授权。其他 401 或 403 停在 `waiting/node_unverified`，修复节点授权并手动测试后自动继续。
 - 写入语音副本和封存完整成果前分别检查容量。写满或存储不可用时显示 `insufficient_storage` 或 `storage_unavailable`，从 5 秒开始退避，最长 300 秒。检查收件目录及数据库所在磁盘，勿删除唯一副本。封存失败后重启会用已保存的图文和语音副本继续，不重新派单。
 
 语音状态、结果、文字稿和字幕每次读取前都核对实例及分支状态，实例变化时停止后续读取。更换默认语音节点请按[切换排空步骤](catalog.md#更换默认语音实例时继续排空)操作。在途和待核对数量包含每个视频分支的当前尝试。只有已获编号且仍在运行的任务才可通过匹配原实例与原配置的排空槽续查。排空槽禁止建单和重试。
 
 ## B11 领取核对
 
-按[交付协议](delivery.md)在七天内读 `GET /v1/runs/{run_id}/result`，核对运行、目标和版本，再按产物编号下载、复读并比对类型、字节数和 SHA-256。固定的计划 `outputs` 只有 `source.json`。实际角色还取决于来源。
+按[交付协议](delivery.md)读 `GET /v1/runs/{run_id}/result`，核对运行、目标和版本，再按产物编号下载、复读并比对类型、字节数和 SHA-256。固定的计划 `outputs` 只有 `source.json`。实际角色还取决于来源。
 
 | 来源字段 `content_kind` | 必需文件 | 缺项规则 |
 |---|---|---|

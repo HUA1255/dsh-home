@@ -132,12 +132,13 @@ def test_failed_summary_retries_only_summary_job(writer, admin, beer):
     assert writer["writes"] == ["/v1/jobs", "/v1/jobs/sum-1/retry"]
 
 
-def test_changed_model_stops_and_requires_review(writer, admin, beer):
+def test_refused_model_is_retried_and_stays_available(writer, admin, beer):
     writer["reject"] = True
     with managed() as client:
         run = start(client, admin, beer)
-        assert until(client, beer, run, lambda r: r["status"] == "waiting")["reason"] == "approval_required"
-        assert NAME not in {op["id"] for op in business(client, beer)}
+        state = until(client, beer, run, lambda r: r["status"] == "failed" and r["attempt"] == 3)
+        assert state["reason"] == "destination_changed" and state["retryable"]
+        assert NAME in {op["id"] for op in business(client, beer)}
 
 
 @pytest.mark.parametrize("kind", ["type", "answer"])
@@ -145,7 +146,7 @@ def test_wrong_summary_result_not_delivered(writer, admin, beer, kind):
     writer["type"] = "图文" if kind == "type" else "其他"
     with managed() as client:
         run = start(client, admin, beer, **({"type": "视频"} if kind == "type" else {}))
-        assert until(client, beer, run, lambda r: r["status"] == "waiting")["reason"] == "node_unverified"
+        assert until(client, beer, run, lambda r: r["status"] == "failed")["reason"] == "result_invalid"
 
 
 @pytest.mark.parametrize("fmt,code", [("mp4", None), ("mov", None), ("mkv", None), ("wav", None),

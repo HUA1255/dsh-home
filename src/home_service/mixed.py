@@ -64,7 +64,7 @@ def checked_page(url, result):
     identity = article.checked_page(url, result)
     # 展开页只能证明地址，不能证明解析器从多篇笔记里选中了哪篇视频。
     if (result["platform"] == "xiaohongshu" and result["kind"] in ("video", "mixed")
-            and result.get("note_id") != identity):
+            and (result.get("note_id") or identity) != identity):
         raise Unverified
     return identity
 
@@ -81,17 +81,13 @@ def direct(result):
         raise Unverified
     source = dict(type="direct", url=url, platform=site, page_url=result["canonical_url"])
     for key in ("title", "author"):
-        if result[key]:
-            if not isinstance(result[key], str) or url in result[key]:
-                raise Unverified
+        if isinstance(result.get(key), str) and result[key] and url not in result[key]:
             source[key] = result[key]
     return source
 
 
 def split(inbox, row, result):
     checked_page(json.loads(row["payload"])["input"]["url"], result)
-    if result["platform"] == "x" and bool(result["images"]) != (result["kind"] == "mixed"):
-        raise Unverified
     source = direct(result)
     with inbox.store.transaction() as db:
         if article.active(db, row):
@@ -150,10 +146,9 @@ def control(db, inbox, row, retry):
             article.control(db, inbox, row, None)
         else:
             db.execute("UPDATE home_article_runs SET cancel_requested_at=? WHERE run_id=?", (time.time(), row["run_id"]))
-        if v["state"] in ("dispatching", "running") or (v["job_id"] and v["reason"] == "read_interrupted"):
-            update(db, v, "waiting", reason="remote_cancel_unavailable")
-        elif v["state"] not in ("waiting", "succeeded"):
-            update(db, v, "cancelled")
+        if v["state"] != "succeeded":
+            remote = v["state"] in ("dispatching", "running") or (v["job_id"] and v["state"] == "waiting")
+            update(db, v, "cancelled", reason="remote_cancel_unavailable" if remote else None)
         return
     if status["status"] != "failed" or not status["retryable"] or status["attempt"] != retry.attempt:
         raise Rejected(409, "NOT_RETRYABLE")
@@ -164,12 +159,12 @@ def control(db, inbox, row, retry):
         if v["reason"] == "media_expired":
             enqueue(db, row, v["attempt"] + 1, v["source"], "refresh")
         else:
-            state = "running" if v["reason"] == "read_interrupted" else "pending"
-            enqueue(db, row, v["attempt"] + 1, v["source"], v["step"], v["job_id"], state)
+            enqueue(db, row, v["attempt"] + 1, v["source"], v["step"],
+                    None if v["reason"] in article.FRESH else v["job_id"])
 
 
-# 除结构化来源以外，还要拒绝上游在导出标题、作者或正文中回显临时地址。
-MEDIA_URL = re.compile(rb"https?://(?:video[.]twimg[.]com|[a-z0-9._-]+[.]xhscdn[.]com)/", re.I)
+# 上游偶尔在标题、作者或正文里带出临时媒体地址，去掉再入库。
+MEDIA_URL = re.compile(rb"""https?://(?:video[.]twimg[.]com|[a-z0-9._-]+[.]xhscdn[.]com)/[^\s"'<>()\[\]\\]*""", re.I)
 
 
 def join(db, inbox, row):
@@ -190,21 +185,24 @@ def join(db, inbox, row):
     files, media, missing = {}, {}, []
     if original["kind"] != "video":
         collection = json.loads(row["collection"])
-        files, media = article.article_files(db, row, collection)
-        source.update(collection["source"], collection_url=article.collect_url(url, original))
+        files, media, saved = article.article_files(db, row, collection)
+        source.update(saved, collection_url=article.collect_url(url, original))
     if original["kind"] in ("mixed", "video"):
-        if not v["job_id"] or not v["transcript"]:
-            raise Unverified
         source["media_work_id"] = identity
-        files["transcript.md"], media["transcript.md"] = v["transcript"], "text/markdown"
+        if v["transcript"]:
+            files["transcript.md"], media["transcript.md"] = v["transcript"], "text/markdown"
+        else:
+            missing.append("transcript.md")
         if v["subtitles"]:
             files["subtitles.srt"], media["subtitles.srt"] = v["subtitles"], "application/x-subrip"
         else:
             missing.append("subtitles.srt")
+    source = {key: MEDIA_URL.sub(b"", value.encode()).decode() if key in ("title", "author") else value
+              for key, value in source.items()}
+    files = {role: data if media[role].startswith("image/") else MEDIA_URL.sub(b"", data)
+             for role, data in files.items()}
     files[PRIMARY] = json.dumps(source, ensure_ascii=False).encode()
     media[PRIMARY] = "application/json"
-    if any(MEDIA_URL.search(data) for role, data in files.items() if not media[role].startswith("image/")):
-        raise Unverified
     inbox.files.ensure_capacity(db, sum(map(len, files.values())))
     inbox.deliveries.publish(db, row, files, media, source, missing)
     db.execute("DELETE FROM home_article_images WHERE run_id=?", (row["run_id"],))
@@ -219,10 +217,14 @@ def update(db, row, state, *, job_id=None, reason=None, retryable=False, delay=0
 def record(inbox, row, state, **kwargs):
     with inbox.store.transaction() as db:
         if active(db, row):
+            if (state == "failed" and not kwargs.get("retryable")
+                    and json.loads(row["resolved"])["kind"] == "mixed"):
+                # 视频没有可用的声音或无法处理时，图文照常入库，缺少的文字稿另行注明。
+                return update(db, row, "publishing", reason=kwargs["reason"])
             if (kwargs.get("job_id") and not row["job_id"]
                     and db.execute("SELECT 1 FROM home_link_video WHERE run_id=? AND job_id=?",
                                    (row["run_id"], kwargs["job_id"])).fetchone()):
-                return update(db, row, "waiting", reason="node_unverified")
+                return update(db, row, "failed", reason="result_invalid", retryable=True)
             update(db, row, state, **kwargs)
         elif kwargs.get("job_id"):
             db.execute("""UPDATE home_link_video SET job_id=? WHERE run_id=? AND attempt=? AND job_id IS NULL""",
@@ -237,15 +239,16 @@ def dispatch(inbox, row):
         if not current or current["state"] != "pending":
             return False
         if not operations.authorized(db, inbox, row):
-            update(db, row, "waiting", reason="approval_required")
+            update(db, row, "waiting", reason="node_unverified")
             return False
+        operations.adopt(db, inbox, row)
         update(db, row, "dispatching")
         return True
 
 
 def check_source(row, job):
     source = json.loads(row["source"])
-    if any(job["source"].get(k) != source[k] for k in ("type", "platform", "url", "page_url")):
+    if job["source"].get("url") != source["url"]:
         raise Unverified
 
 
@@ -274,22 +277,17 @@ async def exports(inbox, row, client, slot, path):
     if result["job_id"] != row["job_id"] or result["status"] != "succeeded":
         raise Unverified
     empty = result["text"] == "" and result["segments"] == [] and result["paragraphs"] == []
-    if not empty:
-        voice_node.check_transcript(result)
+    if empty:
+        return None
+    voice_node.check_transcript(result)
     await verify_read(inbox, row, client, slot)
     md = check_read(await client.get(path + "/exports/md"))
-    voice_node.check_export(md, "md", result)
-    if MEDIA_URL.search(md.content):
-        raise Unverified
+    voice_node.check_export(md, "md")
     # 实例核验失败必须停止，不能当作缺少可选字幕。
     await verify_read(inbox, row, client, slot)
-    if empty:
-        # BeeBox 无可识别语音时只导出标题和空字幕。矛盾或缺失的导出不能作此判断。
-        voice_node.check_export(check_read(await client.get(path + "/exports/srt")), "srt", result)
-        return None
     try:
         srt = check_read(await client.get(path + "/exports/srt"))
-        voice_node.check_export(srt, "srt", result)
+        voice_node.check_export(srt, "srt")
     except (httpx.HTTPError, UnicodeDecodeError, Unverified):
         return md.content, None
     return md.content, srt.content
@@ -308,7 +306,7 @@ def complete(inbox, row, transcript, subtitles):
 def publish(inbox, row):
     with inbox.store.transaction() as db:
         if active(db, row):
-            update(db, row, "succeeded")
+            update(db, row, "succeeded", reason=row["reason"] if not row["transcript"] else None)
             join(db, inbox, row)
 
 
@@ -336,8 +334,6 @@ async def refresh(inbox, row):
         response = await client.post("/v1/resolve", json={"url": url})
     if node_access.site_restricted(response):
         return await run_in_threadpool(record, inbox, row, "failed", reason="site_restricted")
-    if response.status_code in (401, 403):
-        return await run_in_threadpool(record, inbox, row, "waiting", reason="approval_required")
     if response.status_code != 200:
         error = response.json()
         if error["stage"] in ("resolve", "validation", "fetch") and error["error_code"]:
@@ -351,7 +347,7 @@ async def refresh(inbox, row):
             raise Unverified
         source = direct(result)
     except (Unverified, KeyError, ValueError, TypeError, AttributeError):
-        return await run_in_threadpool(record, inbox, row, "waiting", reason="node_unverified")
+        return await run_in_threadpool(record, inbox, row, "failed", reason="result_invalid", retryable=True)
     with inbox.store.transaction() as db:
         if active(db, row):
             update(db, row, "succeeded")
@@ -364,9 +360,7 @@ async def process(inbox, row):
     if row["state"] == "publishing":
         return await run_in_threadpool(publish, inbox, row)
     if row["state"] == "dispatching":
-        if row["step"] == "refresh":
-            return await run_in_threadpool(record, inbox, row, "failed", reason="resolve_interrupted", retryable=True)
-        return await run_in_threadpool(record, inbox, row, "waiting", reason="submission_unknown")
+        raise Unverified  # 上次进程在提交途中中断，由 pause 续接。
     if row["state"] == "pending":
         checked_page(json.loads(row["payload"])["input"]["url"], json.loads(row["resolved"]))
     if row["step"] == "refresh":
@@ -382,6 +376,10 @@ async def process(inbox, row):
                 if current["status"] != "failed" or not current["retryable"]:
                     return await run_in_threadpool(record, inbox, row, "running")
             await inbox.catalog.verify_voice(client, slot, writing=True)
+            url = json.loads(row["source"])["url"]
+            if row["attempt"] > 1 and not row["job_id"] and (known := await voice_node.find_job(
+                    client, voice_node.known_jobs(inbox), lambda job: job["source"].get("url") == url)):
+                return await run_in_threadpool(record, inbox, row, "running", job_id=known)
             if not await run_in_threadpool(dispatch, inbox, row):
                 return
             if row["job_id"]:
@@ -413,12 +411,19 @@ def due(inbox):
         return db.execute(ACTIVE + " AND v.next_check<=? ORDER BY v.next_check LIMIT 16", (time.time(),)).fetchall()
 
 
+def again(db, row):
+    enqueue(db, row, row["attempt"] + 1, row["source"], row["step"])
+    db.execute("UPDATE home_link_video SET next_check=? WHERE run_id=? AND attempt=?",
+               (time.time() + article.RESEND_DELAY, row["run_id"], row["attempt"] + 1))
+
+
 async def advance(inbox, row):
     try:
         await process(inbox, row)
     except (httpx.HTTPError, httpx.InvalidURL, ValueError, KeyError, TypeError, AttributeError,
             Unverified, Rejected, OSError, sqlite3.Error) as exc:
-        await run_in_threadpool(article.pause, inbox, row, exc, active=active, update=update)
+        await run_in_threadpool(article.pause, inbox, row, exc, table="home_link_video",
+                                active=active, update=update, again=again)
 
 
 async def serve(inbox):
