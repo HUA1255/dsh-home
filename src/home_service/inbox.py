@@ -19,7 +19,7 @@ from fastapi.routing import APIRoute
 from pydantic import BaseModel, Field, StrictBool, RootModel, model_validator
 from starlette.requests import ClientDisconnect
 
-from . import nas, notify, operations, transcription
+from . import nas, notify, operations, recovery, registry, summary, transcription
 from .catalog import Grant, _version, invalid_change
 from .identity import CredentialGuard, bearer, current_device, is_current_admin
 from .inbox_files import InboxFiles, Rejected
@@ -31,19 +31,24 @@ MAX_BYTES = 500 * 1024 * 1024
 DESTINATION = "home 本机收件箱"
 RETENTION = "until_manual_removal"
 PLAN_SECONDS = 300
+UPLOAD_BYTES_PER_SECOND = 1024 * 1024  # 估算上传时限用的最低速度
 REQUEST_ID_PATTERN = r"^[A-Za-z0-9_-]{1,128}$"
 Digest = Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")]
 
 
 class Original(BaseModel, extra="forbid", strict=True):
     kind: Literal["file"]
-    bytes: int = Field(gt=0, le=MAX_BYTES)
+    bytes: int = Field(gt=0, le=2**50)
     sha256: Digest
 
 
 class Audio(Original):
     kind: Literal["audio.file"]
-    format: Literal["wav", "m4a", "mp3", "aac", "flac", "ogg", "opus", "webm"]
+    format: str = Field(pattern=r"^[a-z0-9]{1,8}$")
+
+
+class MaterialBundle(Original):
+    kind: Literal["material.bundle"]
 
 
 class Options(BaseModel, extra="forbid"):
@@ -74,6 +79,25 @@ class Plan(Intent):
         return self
 
 
+class SummaryOptions(BaseModel, extra="forbid", strict=True):
+    type: summary.SummaryType | None = None
+
+
+class SummaryIntent(BaseModel, extra="forbid", strict=True):
+    operation: Literal["text.summarize"]
+    major: int = Field(ge=1, le=1)
+    offer_revision: Digest
+    delivery_target: Identifier
+    options: SummaryOptions
+
+    def payload(self):
+        return json.dumps({"options": self.options.model_dump()}, sort_keys=True)
+
+
+class SummaryPlan(SummaryIntent):
+    input: MaterialBundle
+
+
 FileId = Annotated[str, Field(pattern=r"^[a-f0-9]{32}$")]
 RequestId = Annotated[str, Field(pattern=REQUEST_ID_PATTERN)]
 
@@ -83,6 +107,12 @@ class Uploaded(BaseModel, extra="forbid"):
 
 
 class Submission(Intent):
+    input: Uploaded
+    plan_id: FileId
+    request_id: RequestId
+
+
+class SummarySubmission(SummaryIntent):
     input: Uploaded
     plan_id: FileId
     request_id: RequestId
@@ -98,7 +128,7 @@ class InlineIntent(BaseModel, extra="forbid", strict=True):
 
     @model_validator(mode="after")
     def check_operation(self):
-        if self.operation == "meeting.minutes" or self.operation not in operations.BUILTINS:
+        if self.operation in operations.FILE_OPERATIONS or self.operation not in operations.BUILTINS:
             raise ValueError
         self.payload()
         return self
@@ -112,12 +142,17 @@ class InlineSubmission(InlineIntent):
     request_id: RequestId
 
 
-PLAN_FORM = RootModel[Plan | InlineIntent]
-SUBMISSION_FORM = RootModel[Submission | InlineSubmission]
+PLAN_FORM = RootModel[Plan | SummaryPlan | InlineIntent]
+SUBMISSION_FORM = RootModel[Submission | SummarySubmission | InlineSubmission]
 
 
 class Retry(BaseModel, extra="forbid", strict=True):
     attempt: int = Field(gt=0)
+
+
+def upload_seconds(size):
+    """上传时限与确认有效期分开，按最低速度估算并留出固定余量。"""
+    return PLAN_SECONDS + size // UPLOAD_BYTES_PER_SECOND
 
 
 class Confirmation(BaseModel, extra="forbid"):
@@ -294,16 +329,19 @@ class Inbox:
         with self.store.transaction() as db:
             offer = self.authorize(db, user, form.delivery_target, form.offer_revision, form.operation)
             inline = isinstance(form, InlineIntent)
+            payload = form.payload() if isinstance(form, (InlineIntent, SummaryIntent)) else None
             if inline:
-                payload = form.payload()
                 if self.guard.matches(db, payload):
                     raise Rejected(400, "INVALID_REQUEST")
                 operations.BUILTINS[form.operation].validate(form.input, form.options, offer)
                 size, checksum, subtitles = 0, _version(payload), False
             else:
-                size, checksum, subtitles = form.input.bytes, form.input.sha256, form.options.subtitles
+                size, checksum = form.input.bytes, form.input.sha256
+                subtitles = getattr(form.options, "subtitles", False)
+                if isinstance(form.input, Audio) and form.input.format not in registry.MEDIA_FORMATS:
+                    raise Rejected(400, "UNSUPPORTED_FORMAT")
                 if size > offer["input"]["max_bytes"]:
-                    raise Rejected(400, "INVALID_REQUEST")
+                    raise Rejected(400, "TOO_LARGE")
             pending = db.execute("""SELECT count(*) FROM home_inbox_plans
                 WHERE device_id=? AND run_id IS NULL AND expires>?""", (user.device_id, time.time())).fetchone()[0]
             if pending >= 64:
@@ -313,6 +351,8 @@ class Inbox:
                       "disclosures": offer["data_use"], "expires_in_seconds": PLAN_SECONDS, "retention": RETENTION}
             if inline and (disclose := getattr(operations.BUILTINS[form.operation], "disclosures", None)):
                 result["disclosures"] = disclose(form.input, form.options, offer)
+            if not inline:
+                result["upload_seconds"] = upload_seconds(size)
             if subtitles:
                 result["outputs"] += offer["optional_outputs"]
             result["plan_digest"] = _version(result)
@@ -321,8 +361,33 @@ class Inbox:
                  operation, format, subtitles, payload, ready) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (result["plan_id"], user.device_id, user.app, form.delivery_target, form.offer_revision,
                  size, checksum, time.time() + PLAN_SECONDS, result["plan_digest"],
-                 form.operation, getattr(form.input, "format", None), subtitles, payload if inline else None, inline))
+                 form.operation, getattr(form.input, "format", None), subtitles, payload, inline))
             return result
+
+    def node_interrupted(self, db, operation):
+        """节点短暂失联不影响 home 收件。暂停、撤权和换模仍会中断。"""
+        nodes = {"text.summarize": ("brew",), "meeting.minutes": ("beebox", "brew"), "audio.transcribe": ("beebox",)}
+        states = [self.catalog.read(db, node) for node in nodes.get(operation, ())]
+        return (any(s["health"] != "healthy" for s in states)
+                and all(s["state"] == "approved" and not s.get("problem") for s in states))
+
+    def checked_upload(self, db, user, plan_id):
+        """接收过程可能长于会话有效期。会话只在开始时核对，之后核对设备、目标和授权仍然有效。"""
+        row = db.execute("SELECT * FROM home_inbox_plans WHERE plan_id=? AND device_id=? AND app=?",
+                         (plan_id, user.device_id, user.app)).fetchone()
+        if not row or not transcription.device_allowed(db, row):
+            raise Rejected()
+        offer = next((op for op in self.available(db, user) if op["id"] == row["operation"]), None)
+        if not offer or offer["state"] != "ready":
+            if not self.node_interrupted(db, row["operation"]):
+                raise Rejected() if not offer else Rejected(409, "OFFER_CHANGED")
+        elif row["target"] not in offer["delivery_targets"]:
+            raise Rejected()
+        elif row["offer_revision"] != offer["offer_revision"]:
+            raise Rejected(409, "OFFER_CHANGED")
+        if row["expires"] <= time.time():
+            raise Rejected(409, "PLAN_EXPIRED")
+        return row
 
     def checked_plan(self, db, user, plan_id, *, purpose: Literal["confirm", "upload", "submit"]):
         row = db.execute("SELECT * FROM home_inbox_plans WHERE plan_id=? AND device_id=? AND app=?",
@@ -351,7 +416,7 @@ class Inbox:
     def reserve(self, user, plan_id, request_id):
         with self.store.transaction() as db:
             row = self.checked_plan(db, user, plan_id, purpose="upload")
-            if row["payload"] is not None:
+            if row["operation"] in operations.BUILTINS and row["operation"] not in operations.FILE_OPERATIONS:
                 raise Rejected(400, "INVALID_REQUEST")
             if self.guard.matches(db, request_id):
                 raise Rejected(400, "INVALID_REQUEST")
@@ -361,36 +426,45 @@ class Inbox:
                     raise Rejected(409, "REQUEST_CONFLICT")
             elif row["upload_id"] != request_id:
                 raise Rejected(409, "REQUEST_CONFLICT")
+            # 已确认的计划从开始上传起另计时限，不占用确认有效期。
+            deadline = max(row["expires"], time.time() + upload_seconds(row["size"]))
             if row["file_id"]:
                 if row["archive_state"] == "retry":
-                    db.execute("UPDATE home_inbox_plans SET archive_state='archiving' WHERE plan_id=?", (plan_id,))
-                    return row
+                    db.execute("UPDATE home_inbox_plans SET archive_state='archiving', expires=? WHERE plan_id=?",
+                               (deadline, plan_id))
+                    return dict(row) | {"expires": deadline}
                 if not row["ready"]:
                     raise Rejected(409, "UPLOAD_IN_PROGRESS")
                 return row
             self.files.ensure_capacity(db, row["size"])
             state = "writing" if self.webdav and row["operation"] in RECORDINGS else None
-            return db.execute("""UPDATE home_inbox_plans SET upload_id=?, file_id=?, archive_state=?
-                WHERE plan_id=? RETURNING *""", (request_id, uuid.uuid4().hex, state, plan_id)).fetchone()
+            return db.execute("""UPDATE home_inbox_plans SET upload_id=?, file_id=?, archive_state=?, expires=?
+                WHERE plan_id=? RETURNING *""",
+                (request_id, uuid.uuid4().hex, state, deadline, plan_id)).fetchone()
 
     def validate_stream(self, user, row):
         with self.store.transaction(write=False) as db:
-            self.checked_plan(db, user, row["plan_id"], purpose="upload")
+            self.checked_upload(db, user, row["plan_id"])
 
     def finish(self, user, row):
         before = None
+        if row["operation"] == "text.summarize" and not row["ready"]:
+            summary.load(self, row)
         if row["archive_state"] in ("writing", "retry"):
             with self.store.transaction() as db:
-                db.execute("UPDATE home_inbox_plans SET archive_state='archiving' WHERE file_id=?", (row["file_id"],))
+                # 归档要写入并读回核对，与上传分开计时。
+                db.execute("UPDATE home_inbox_plans SET archive_state='archiving', expires=max(expires,?) WHERE file_id=?",
+                           (time.time() + 3 * upload_seconds(row["size"]), row["file_id"]))
             before = nas.save(self.webdav, self.files, row, lambda: self.validate_stream(user, row))
         with self.store.transaction() as db:
-            current = self.checked_plan(db, user, row["plan_id"], purpose="upload")
+            current = self.checked_upload(db, user, row["plan_id"])
             if current["file_id"] != row["file_id"]:
                 raise Rejected(409, "REQUEST_CONFLICT")
             if before is not None:
                 self.files.recheck(row, before)
-            db.execute("""UPDATE home_inbox_plans SET ready=1, archive_state=?
-                WHERE file_id=?""", ("stored" if before else row["archive_state"], row["file_id"]))
+            # 收完后重新留出提交时间。
+            db.execute("""UPDATE home_inbox_plans SET ready=1, archive_state=?, expires=? WHERE file_id=?""",
+                       ("stored" if before else row["archive_state"], time.time() + PLAN_SECONDS, row["file_id"]))
             if not row["ready"]:
                 self.files.ensure_capacity(db)
             return JSONResponse({"file_id": row["file_id"]}, status_code=201)
@@ -435,6 +509,8 @@ class Inbox:
         row = self.checked_plan(db, user, form.plan_id, purpose="submit")
         if isinstance(form, InlineSubmission):
             matches = row["payload"] == form.payload()
+        elif isinstance(form, SummarySubmission):
+            matches = row["file_id"] == form.input.file_id and row["payload"] == form.payload()
         else:
             matches = row["file_id"] == form.input.file_id and row["subtitles"] == form.options.subtitles
         if (form.operation != row["operation"] or not matches
@@ -489,6 +565,17 @@ class Inbox:
                 return self.receipt(db, row)
         return transcription.control(user, retry, self, run_id)
 
+    def recheck(self, user, run_id):
+        """按原任务号只读核对。受理未知的步骤没有编号可查，保持原状。"""
+        with self.store.transaction() as db:
+            row = db.execute("SELECT * FROM home_inbox_plans WHERE run_id=? AND device_id=? AND app=?",
+                             (run_id, user.device_id, user.app)).fetchone()
+            if not row or row["operation"] == "inbox.store":
+                raise Rejected()
+            self.authorize_read(db, user, row)
+            recovery.resume(db, run_id=run_id)
+            return self.receipt(db, row)
+
     def status(self, user, run_id):
         with self.store.transaction(write=False) as db:
             row = db.execute("SELECT * FROM home_inbox_plans WHERE device_id=? AND app=? AND run_id=?",
@@ -514,7 +601,7 @@ class Inbox:
                 WHERE device_id=? AND app=? AND upload_id=?""", (user.device_id, user.app, request_id)).fetchone()
             if not row:
                 return {"files": []}
-            if row["operation"] in ("audio.transcribe", "meeting.minutes"):
+            if row["operation"] == "audio.transcribe" or row["operation"] in operations.FILE_OPERATIONS:
                 # 同一读事务已核对当前会话、原设备和应用。核对上传不依赖新派单权限。
                 if row["target"] not in user.targets:
                     raise Rejected()
@@ -532,6 +619,12 @@ def identifier(values):
     if len(values) != 1 or not re.fullmatch(REQUEST_ID_PATTERN, values[0]):
         raise Rejected(400, "INVALID_REQUEST")
     return values[0]
+
+
+async def empty_body(request):
+    async for chunk in request.stream():
+        if chunk:
+            raise Rejected(400, "INVALID_REQUEST")
 
 
 async def apply(request, model, action, *args):
@@ -558,6 +651,7 @@ async def lifespan(app):
         notifications = group.create_task(app.state.inbox.notifications.serve())
         task = group.create_task(sweep())
         worker = group.create_task(transcription.serve(app.state.inbox))
+        rechecks = group.create_task(recovery.serve(app.state.inbox))
         workers = [group.create_task(module.serve(app.state.inbox))
                    for name, module in operations.BUILTINS.items() if name != "meeting.minutes"]
         try:
@@ -566,6 +660,7 @@ async def lifespan(app):
             notifications.cancel()
             task.cancel()
             worker.cancel()
+            rechecks.cancel()
             for other in workers:
                 other.cancel()
             registry.cancel()
@@ -641,10 +736,15 @@ def mount_inbox(admin_app, device_app, identities, path):
     async def cancel(request: Request, run_id: str):
         if request.query_params:
             raise Rejected(400, "INVALID_REQUEST")
-        async for chunk in request.stream():
-            if chunk:
-                raise Rejected(400, "INVALID_REQUEST")
+        await empty_body(request)
         return await run_in_threadpool(inbox.control, request.state.principal, None, run_id)
+
+    @device.post("/runs/{run_id}/recheck", status_code=202)
+    async def recheck(request: Request, run_id: str):
+        if request.query_params:
+            raise Rejected(400, "INVALID_REQUEST")
+        await empty_body(request)
+        return await run_in_threadpool(inbox.recheck, request.state.principal, run_id)
 
     @device.post("/runs/{run_id}/retry", status_code=202)
     async def retry(request: Request, run_id: str):

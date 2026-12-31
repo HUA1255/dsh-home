@@ -50,7 +50,12 @@ const labels = {
   submission_unknown:'节点受理未知，请勿重投', remote_cancel_unavailable:'取消待核对',
   upload_may_have_completed:'上传可能已完成', approval_required:'需重新核对授权',
   transcription:'转写', summary:'摘要', summary_failed:'摘要失败',
-  transcription_failed:'转写失败', node_unverified:'节点或成果未通过核验'
+  transcription_failed:'转写失败', node_unverified:'节点或成果未通过核验',
+  essay:'短文', resolve:'解析', collect:'采集', images:'原图', read_images:'读图', refresh:'重新解析', complete:'完成',
+  read_interrupted:'读取中断，将自动续查', probe_interrupted:'派发前核验中断', resolve_interrupted:'解析中断',
+  link_rejected:'节点不接受该链接', video_unavailable:'视频无法访问', login_required:'节点需登录该站点',
+  subtitles_unavailable:'没有平台字幕', site_failed:'站点返回异常', download_failed:'媒体下载失败',
+  node_tool_missing:'节点缺少下载工具', no_audio:'视频没有声音', file_too_large:'媒体超过节点上限', no_speech:'未识别到语音'
 };
 const when = seconds => new Date(seconds * 1000).toLocaleString('zh-CN', {hour12:false});
 function render(run) {
@@ -60,7 +65,9 @@ function render(run) {
     node.textContent = value;
     card.append(node);
   }
-  const kind = {'inbox.store':'原样收件', 'audio.transcribe':'录音转写', 'meeting.minutes':'会议纪要'}[run.operation] || run.operation;
+  const kind = {'inbox.store':'原样收件', 'audio.transcribe':'录音转写', 'meeting.minutes':'会议纪要',
+    'article.save':'保存图文', 'link.organize':'整理链接', 'research.essay':'研究短文',
+    'video.transcribe':'视频转写', 'text.summarize':'摘要'}[run.operation] || run.operation;
   line('h3', [kind, labels[run.status], when(run.accepted_at)].join(' · '));
   line('p', [run.app, run.target, run.run_id].join(' · '));
   if (run.attempt) {

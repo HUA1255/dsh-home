@@ -30,6 +30,8 @@
    ```
 
 2. 200 返回以上字段和 `plan_id`、`plan_digest`、`outputs: ["original"]`、`disclosures: [{"material":"file","destination":"home 本机收件箱"}]`、`expires_in_seconds: 300`、`retention: "until_manual_removal"`。向用户展示所选原件、核对过的 home 实例、目的地、目标、期限与保存策略。**只有获得用户或宿主本次明确批准后**，才可向 `POST /v1/plans/{plan_id}/confirm` 提交 `{"approved":true,"plan_digest":"<原样返回计划摘要>"}`。确认成功返回 `{"state":"confirmed"}`。此确认是设备对审批结果的声明，服务端无法代替宿主验证用户操作。单有计划编号无法上传。确认不延长有效期。
+
+   响应中的 `upload_seconds` 是开始上传后的时限，为 300 秒加上按每秒 1 MiB 计算的时间，不占用确认有效期。收件完成后重新留出 300 秒用于提交。传输期间会话到期不影响本次上传，但设备撤销、目标或操作撤权会立即中断。
 3. `POST /v1/files` 用单个 `Content-Type: application/octet-stream`、`X-Plan-Id`、`X-Request-Id`，正文为原始字节流。上传与运行分别生成稳定的随机请求号，格式均为 `[A-Za-z0-9_-]{1,128}`。201 返回 `{"file_id":"…"}`。断线后先 `GET /v1/files?request_id=…`。返回 `files` 数组，空数组表示当前未查到，`{"status":"uploading"}` 等待核对，`{"status":"expired"}` 重新试算，`{"file_id":"…"}` 可在有效期内提交。上传开始后，断线或写入失败会释放暂存空间，原请求号仍绑定原计划。无结果且计划仍有效时，按原计划、原号重传整份文件。首次上传超出计划大小返回 413。上传成功后，在有效期内按原计划、原号重传相同内容会返回原 `file_id`。重传内容或长度改变、换计划复用原号或同一计划换号均返回 409 `REQUEST_CONFLICT`。重新试算后使用新号。进程异常终止可能一直显示上传中，直到计划过期。
 4. `POST /v1/runs` 使用试算的操作、主版本、授权版本、目标和空选项。把 `input` 换为 `{"file_id":"…"}`，再加 `plan_id` 和单独的 `request_id`。计划必须在提交时仍有效。202 返回 `{"run_id":"…","status":"succeeded","status_url":"/v1/runs/…"}`。丢回执先用 `GET /v1/runs?request_id=…` 查 `runs` 数组，或按 `status_url` 查询。已受理的相同请求在计划过期后仍可恢复原回执。同一计划只能绑定一次上传和一次收件。
 

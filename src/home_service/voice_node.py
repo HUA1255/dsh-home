@@ -47,7 +47,9 @@ def body(response, status=200):
 
 async def upload(client, stream, row):
     name = "audio." + row["format"]
-    metadata = body(await client.post("/v1/files", files={"file": (name, stream)}), 201)
+    # 节点收完整份文件后还要落盘和核对摘要，按大小放宽等待回执的时间。
+    timeout = httpx.Timeout(15, write=300, read=60 + row["size"] / (20 * 1024**2))
+    metadata = body(await client.post("/v1/files", files={"file": (name, stream)}, timeout=timeout), 201)
     if metadata["size_bytes"] != row["size"] or metadata["sha256"] != row["sha256"]:
         raise Unverified
     return checked_id(metadata["id"])

@@ -186,6 +186,17 @@ def test_only_supported_article_sites_are_admitted(node, admin, beer):
         assert not node.calls
 
 
+def test_lost_resolve_response_can_be_retried_without_duplicate_job(node, admin, beer):
+    node.errors["/v1/resolve"] = httpx.ReadTimeout("lost")
+    with managed() as client:
+        run = start(client, beer, approve(client, admin, beer))
+        state = finish(client, beer, run, "failed")
+        assert state["reason"] == "resolve_interrupted" and state["retryable"]
+        assert client.post(run["status_url"] + "/retry", headers=beer, json={"attempt": 1}).status_code == 202
+        finish(client, beer, run)
+        assert [path for path, body in node.calls if body] == ["/v1/resolve", "/v1/resolve", "/v1/jobs"]
+
+
 PNG = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aALsAAAAASUVORK5CYII=")
 
 

@@ -19,6 +19,7 @@ python3 -m unittest tests.test_managed_contract -v
 | [pairing.json](pairing.json) | 按 `scenarios` 引用的顺序重放 `exchanges`。核对码不能代替申请证明，普通应用不能批准，拒绝、到期、重复领取均不签发。撤销后拒绝续期和旧会话访问。 |
 | [run.json](run.json) | 从计划、上传到提交、查询、下载和确认。每个对象是一对请求和响应。重放、冲突、受理未知和权限错误按下述分支单独验证。 |
 | [nas.json](nas.json) | 启用[录音归档](../../deploy/nas.md)后，两种操作的目录 `data_use`、计划 `disclosures` 以及 `POST /v1/files` 归档失败的 503 响应。字段节选由[归档测试](../../tests/test_nas.py)核对。 |
+| [operations.json](operations.json) | [视频转写](../../deploy/video.md)和[独立摘要](../../deploy/summary.md)的目录声明，由对应测试核对。 |
 | [history.json](history.json) | [只读历史](../../deploy/upgrade.md#只读历史)的列表和详情响应。访问须持指定设备的有效会话。使用[历史测试](../../tests/test_history.py)核对合成旧库、本地文件和 WebDAV。 |
 
 ## 兼容与恢复

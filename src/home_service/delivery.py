@@ -16,7 +16,7 @@ from pydantic import BaseModel, TypeAdapter, ValidationError
 from . import minutes, operations, transcription
 from .delivery_writer import DeliveryWriters, WriterRequest
 from .identity import bearer, current_device, is_current_admin
-from .inbox import FileId, InboxRoute, apply
+from .inbox import FileId, InboxRoute, apply, empty_body
 from .inbox_files import Rejected
 from .management import Identifier, management_page, read_form
 
@@ -215,6 +215,18 @@ class Deliveries:
                 db.execute("UPDATE home_original_deliveries SET receipt_id=? WHERE delivery_id=?",
                            (receipt, delivery_id))
             return {**body, "receipt_id": receipt}
+
+    def renew(self, user, delivery_id):
+        """只有原提交设备可以为自己未确认的交付重新计时。另行授权的再交付由管理员决定期限。"""
+        with self.store.transaction() as db:
+            row = self.lookup(db, user, delivery_id=delivery_id)
+            if row["approved_at"] is not None:
+                raise Rejected()
+            if row["receipt_id"]:
+                raise Rejected(409, "ALREADY_ACKNOWLEDGED")
+            expiry = int(time.time()) + CLAIM_SECONDS
+            db.execute("UPDATE home_original_deliveries SET expires_at=? WHERE delivery_id=?", (expiry, delivery_id))
+            return summary(self.lookup(db, user, delivery_id=delivery_id))
 
     def download(self, user, artifact_id):
         files = self.inbox.files
@@ -492,6 +504,11 @@ def mount_delivery(root, admin_app, device_app, inbox):
     @device.post("/deliveries/{delivery_id}/ack", dependencies=fixed)
     async def acknowledge(request: Request, delivery_id: str):
         return await apply(request, Acknowledgement, deliveries.acknowledge, delivery_id)
+
+    @device.post("/deliveries/{delivery_id}/renew", dependencies=fixed)
+    async def renew(request: Request, delivery_id: str):
+        await empty_body(request)
+        return await run_in_threadpool(deliveries.renew, request.state.principal, delivery_id)
 
     @device.get("/deliveries/{delivery_id}/result", dependencies=fixed)
     def claim(request: Request, delivery_id: str):
