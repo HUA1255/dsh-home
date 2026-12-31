@@ -1,6 +1,6 @@
 # 设备配对、续期与撤销
 
-本文接续[独立 HTTPS 入口和本机管理员初始化](identity.md)。仅 `home_service.identity:create_managed_app` 提供配对接口。旧服务和旧密钥不增加权限。先完成身份升级并备份 SQLite，托管进程启动时在同一库中幂等增建 `home_pairings`、`home_installations`、`home_spent_refresh`、`home_revocations` 和 `home_pairing_audit`，不改旧业务表。按[SQLite 写事务](https://sqlite.org/lang_transaction.html)在核验和变更状态前取得写锁。管理批准、拒绝、撤销在事务内再次核验管理员。高熵凭据仅存摘要。
+本文接续[独立 HTTPS 入口和本机管理员初始化](identity.md)。仅 `home_service.identity:create_managed_app` 提供配对接口。不接受旧共享密钥。先完成身份升级并备份 SQLite，托管进程启动时在同一库中幂等增建 `home_pairings`、`home_installations`、`home_spent_refresh`、`home_revocations` 和 `home_pairing_audit`，不改旧业务表。按[SQLite 写事务](https://sqlite.org/lang_transaction.html)在核验和变更状态前取得写锁。管理批准、拒绝、撤销在事务内再次核验管理员。高熵凭据仅存摘要。
 
 ## 管理员操作
 
@@ -48,7 +48,7 @@ FROM home_pairing_audit ORDER BY event_id DESC LIMIT 100;
 
 在仓库根目录执行 `uv run --frozen pytest -q tests/test_pairing.py tests/test_managed_contract.py tests/test_identities.py tests/test_managed_app.py` 和 `uv run --frozen pytest`。本地模拟和离线样例不证明部署有效。
 
-上线前核验[身份入口的部署与回退条件](identity.md)。用临时设备按申请、等待、批准、领取、身份读取、续期、撤销、旧会话和续期均被拒绝的顺序实测。另测拒绝、过期、重复领取、旧端口不可配对、旧客户端仍可读取原记录。只留状态码和脱敏结论。
+上线前核验[身份入口的部署与回退条件](identity.md)。用临时设备按申请、等待、批准、领取、身份读取、续期、撤销、旧会话和续期均被拒绝的顺序实测。另测拒绝、过期、重复领取、旧端口无监听、旧密钥无法读取历史。只留状态码和脱敏结论。
 
 **紧急回退**时若入口不可信或无法撤销，先隔离托管入口。只在可信环境下复核待领取申请、设备和续期授权。恢复对外访问前完成下述核对和撤销。始终保留数据库、运行归属和原件，不用旧备份覆盖。
 

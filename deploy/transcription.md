@@ -1,6 +1,6 @@
 # 独立托管的单文件转写
 
-仅供[独立 HTTPS 入口](identity.md)的单进程服务使用。旧录音、链接、旧队列、旧密钥、旧回执保持原行为。首个模板为 `audio.transcribe@1`，不依赖 Brew，不生成摘要。成功表示 home 已封存文字稿与交付清单。按[交付说明](delivery.md)下载、核验、确认和查看通知结果。转写不会交付音频原件。请保留发送端原件。
+仅供[独立 HTTPS 入口](identity.md)的单进程服务使用。旧入口已退役，原录音只接受[历史读取](upgrade.md#只读历史)。新录音归档见[配置和验收](nas.md)。首个模板为 `audio.transcribe@1`，不依赖 Brew，不生成摘要。成功表示 home 已封存文字稿与交付清单。按[交付说明](delivery.md)下载、核验、确认和查看通知结果。转写不会交付音频原件。请保留发送端原件。
 
 ## 配置和审批
 
@@ -10,7 +10,7 @@
 2. 在受保护的托管进程环境中指定固定的 `HOME_BEEBOX_BASE_URL`、经独立核对的 `HOME_BEEBOX_INSTANCE_ID`（节点清单的 `instance_id`）和 `HOME_BEEBOX_BUSINESS_TOKEN`（仅节点的 `BEEBOX_BUSINESS_TOKEN`）。勿将令牌写进参数、普通配置、日志、地址或应用。不能把节点自报的编号作为唯一信任依据。实例号只允许字母、数字、下划线和连字符，最长 128。保持地址和凭据一一对应，不使用会在不同实例间切换的负载均衡或代理。优先 HTTPS，HTTP 限已核实的加密专网或回环。
 3. 任一新变量存在即要求两者齐备，`HOME_BEEBOX_BUSINESS_TOKEN`、可选的[只读排空](catalog.md)凭据 `HOME_BEEBOX_DRAIN_BUSINESS_TOKEN`、`HOME_BEEBOX_TOKEN`、`HOME_BREW_TOKEN`、`HOME_BREW_BUSINESS_TOKEN` 必须各不相同。独立入口在首次探测前禁用令牌重复的预设，即使另一项没有配置地址。独立入口不借用旧 `HOME_BEEBOX_TOKEN` 派单。只有旧配置时仍为只读预设。改地址、实例或令牌后重启会重置连接授权。旧配置的批准不能自动开启派单。
 4. 按[连接管理](catalog.md)添加、测试、批准，给应用和目标授权。测试要求健康、队列未暂停，`GET /v1/models` 必须返回 403 和 `AUTH_ADMIN_REQUIRED`，`GET /v1/capabilities` 必须匹配实例和协议。授权和派单还须核对转写绑定、文件输入、产物、节点本地处理、容量和就绪状态。新请求要求最近 90 秒内通过复核，原生连接会自动测试。静态声明按项审批，撤回、异常和排空按[原生登记](catalog.md)处理。网络请求直连，不跟随重定向。节点或应用暂停时不允许新派单，已受理且已知编号的任务仍可在原实例核对。
-5. 只启动一个托管进程和一个调度器。保留旧服务的独立入口，不启动第二个托管副本。启动时给 `home_inbox_plans` 增加 `operation`、`format`、`subtitles`，旧记录默认原样收件。新增 `home_transcription_runs`、`home_transcription_attempts`、`home_transcription_outputs`。受理时在 `home_transcription_runs.grant_epoch` 记录原应用和目标的授权代次。升级前缺少代次的记录不倒填当前授权，可按原任务号继续读取，禁止发起新写入。原件和转写不主动删除，定期检查容量。
+5. 只启动一个托管进程和一个调度器。不要启动第二个托管副本。启动时给 `home_inbox_plans` 增加 `operation`、`format`、`subtitles`，旧记录默认原样收件。新增 `home_transcription_runs`、`home_transcription_attempts`、`home_transcription_outputs`。受理时在 `home_transcription_runs.grant_epoch` 记录原应用和目标的授权代次。升级前缺少代次的记录不倒填当前授权，可按原任务号继续读取，禁止发起新写入。原件和转写不主动删除，定期检查容量。
 
 ## 设备调用
 
@@ -38,4 +38,4 @@
 
 在仓库根目录执行 `uv sync --frozen --offline`，再执行 `uv run --frozen --offline pytest -q tests/test_managed_transcription.py` 和 `uv run --frozen --offline pytest -q`。测试仅用隔离节点和临时数据。部署后仍须以明确批准的短录音验证上述顺序，包括无 Brew、跨设备拒绝、同号重放、重启续查、暂停、撤权、取消和单步重试，保留脱敏证据。不得在生产制造故障或用真实旧任务测试。
 
-回退时先暂停新派单，等待已提交任务核对完毕。保留所有未知受理与取消记录，备份数据库和收件目录。停托管进程，隔离转写数据，移除新预设后按[独立入口说明](identity.md)回退。旧版本不理解转写记录，禁止用旧版托管接口读取含新运行的库或将其当成原样收件。保留原旧服务，勿以旧备份覆盖新资料。
+回退时先暂停新派单，等待已提交任务核对完毕。保留所有未知受理与取消记录，备份数据库和收件目录。停托管进程，隔离转写数据，移除新预设后按[独立入口说明](identity.md)回退。旧版本不理解转写记录，禁止用旧版托管接口读取含新运行的库或将其当成原样收件。勿以旧备份覆盖新资料。

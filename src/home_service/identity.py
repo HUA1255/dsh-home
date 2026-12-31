@@ -1,4 +1,4 @@
-"""各协议按路由挂载，各自鉴权。旧业务密钥始终只属于旧调用者。"""
+"""托管入口按设备和管理员分别鉴权。"""
 
 import hashlib
 import json
@@ -10,14 +10,11 @@ import uuid
 from contextlib import closing, contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal
+from typing import Literal
 
 from fastapi import FastAPI, Request
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse
-
-if TYPE_CHECKING:
-    from .config import Settings
 
 ADMIN_TOKEN_BYTES = 32
 
@@ -28,7 +25,7 @@ def _digest(token: str) -> bytes:
 
 @dataclass(frozen=True)
 class Principal:
-    role: Literal["legacy", "admin", "device"]
+    role: Literal["admin", "device"]
     device_id: str | None = None
     app: str | None = None
     targets: tuple[str, ...] = ()
@@ -262,21 +259,6 @@ def is_current_admin(db, token: str) -> bool:
     return db.execute("SELECT 1 FROM home_identity WHERE admin_digest=?", (_digest(token),)).fetchone() is not None
 
 
-def gateway(legacy: FastAPI, settings: "Settings", lifespan) -> FastAPI:
-    identities = IdentityStore(settings.db_path, migrate=True)
-    guard = CredentialGuard()
-    with identities.transaction(write=False) as db:
-        for node in ("beebox", "brew"):
-            if getattr(settings, node + "_access_mode") == "token" and not guard.independent_token(
-                    getattr(settings, node + "_token"), f"HOME_{node.upper()}_BUSINESS_TOKEN", db=db):
-                raise RuntimeError("节点业务凭据不得与 home、设备或其他节点共用")
-    root = FastAPI(lifespan=lifespan, openapi_url=None)
-    _mount_identity_routes(root, identities, legacy_key=settings.access_key)
-    # Mount 的 path 通配符不匹配换行，会让旧请求编号校验误报 404。
-    root.router.default = legacy
-    return root
-
-
 def create_managed_app() -> FastAPI:
     """供本机反代单独启动，复用已有身份，不加载旧业务或启动旧队列。"""
     try:
@@ -290,23 +272,19 @@ def create_managed_app() -> FastAPI:
     return root
 
 
-def _mount_identity_routes(root: FastAPI, identities: IdentityStore, *, legacy_key: str | None = None) -> None:
+def _mount_identity_routes(root: FastAPI, identities: IdentityStore) -> None:
     admin = FastAPI(openapi_url=None)
     device = FastAPI(openapi_url=None)
 
-    if legacy_key is None:
-        from .pairing import mount_pairings
+    from .pairing import mount_pairings
 
-        mount_pairings(root, admin, identities)
+    mount_pairings(root, admin, identities)
 
     @admin.middleware("http")
     @device.middleware("http")
     async def managed_access(request: Request, call_next):
         token = bearer(request)
-        if legacy_key and token and secrets.compare_digest(token.encode(), legacy_key.encode()):
-            principal = Principal("legacy")
-        else:
-            principal = await run_in_threadpool(identities.authenticate, token) if token else None
+        principal = await run_in_threadpool(identities.authenticate, token) if token else None
         if not principal:
             return JSONResponse({"code": "UNAUTHORIZED", "retryable": False}, status_code=401,
                                 headers={"Cache-Control": "no-store"})
@@ -315,7 +293,7 @@ def _mount_identity_routes(root: FastAPI, identities: IdentityStore, *, legacy_k
                                 headers={"Cache-Control": "no-store"})
         request.state.principal = principal
         response = await call_next(request)
-        catalog = (legacy_key is None and principal.role == "device" and request.method == "GET"
+        catalog = (principal.role == "device" and request.method == "GET"
                    and request.scope["path"] == "/v1/capabilities" and response.status_code in (200, 304)
                    and response.headers.getlist("Cache-Control") == ["private, no-cache"])
         if not catalog:
@@ -332,15 +310,16 @@ def _mount_identity_routes(root: FastAPI, identities: IdentityStore, *, legacy_k
         return {"home_id": identities.home_id, "role": principal.role, "device_id": principal.device_id,
                 "app": principal.app, "targets": principal.targets}
 
-    if legacy_key is None:
-        from .catalog import mount_catalog
-        from .inbox import mount_inbox
+    from .catalog import mount_catalog
+    from .delivery import mount_delivery
+    from .history import mount_history
+    from .inbox import mount_inbox
 
-        path = Path(os.environ["HOME_DB_PATH"])
-        inbox = mount_inbox(admin, device, identities, path)
-        from .delivery import mount_delivery
-        mount_delivery(root, admin, device, inbox)
-        root.state.inbox = inbox
-        mount_catalog(root, admin, device, path, identities.home_id, inbox)
+    path = Path(os.environ["HOME_DB_PATH"])
+    inbox = mount_inbox(admin, device, identities, path)
+    mount_history(device, inbox)
+    mount_delivery(root, admin, device, inbox)
+    root.state.inbox = inbox
+    mount_catalog(root, admin, device, path, identities.home_id, inbox)
     root.mount("/admin", admin)
     root.mount("/v1", device)

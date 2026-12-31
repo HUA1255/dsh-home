@@ -304,12 +304,12 @@ def test_transient_read_rechecks_same_job_only(writer, admin, beer):
 
 
 def test_legacy_history_not_resubmitted_and_new_publication_rejects_old_plan(writer, admin, beer, tmp_path):
-    from home_service import essays
+    from contextlib import closing
+    import sqlite3
 
-    old = essays.EssayStore(tmp_path / "home.sqlite3")
-    try:
-        entry = old.create("旧方向", [])
-        old.update(entry["id"], status="succeeded", result=json.dumps(writer["essay"]))
+    with closing(sqlite3.connect(tmp_path / "home.sqlite3", isolation_level=None)) as old:
+        old.execute("CREATE TABLE essays(id TEXT PRIMARY KEY, status TEXT, result TEXT)")
+        old.execute("INSERT INTO essays VALUES ('first', 'succeeded', ?)", (json.dumps(writer["essay"]),))
         with managed() as client:
             setup(client, admin)
             intent = grant(client, admin, beer)
@@ -321,10 +321,8 @@ def test_legacy_history_not_resubmitted_and_new_publication_rejects_old_plan(wri
             assert fresh["offer_revision"] != intent["offer_revision"]
             assert confirm(client, beer, plan).status_code == 409
             assert not client.get("/v1/deliveries", headers=beer).json()["deliveries"]
-        assert essays.view(old.get(entry["id"]))["result"] == writer["essay"]
+        assert json.loads(old.execute("SELECT result FROM essays").fetchone()[0]) == writer["essay"]
         assert not writer["writes"]
-    finally:
-        old.close()
 
 
 def test_unsupported_template_and_stale_impact_never_apply(node, admin, beer):

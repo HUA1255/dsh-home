@@ -1,6 +1,6 @@
 """平台清单：哪些链接交给 home、走哪条流程。链接规则的唯一出处。
 
-`GET /links/platforms` 原样返回 `public()`；Beer 读它并缓存，内置一份离线副本。
+`public()` 保留离线平台列表结构，托管操作各自限制可用平台。
 两边的测试用同一组样例链接（`tests/fixtures/link_platforms.json`）。
 
 匹配规则：
@@ -70,7 +70,7 @@ def by_key(key: str | None) -> Platform | None:
 
 
 def public() -> dict:
-    """GET /links/platforms 的返回体。"""
+    """与客户端共享的离线规则。"""
     return {"platforms": [{"key": p.key, "name": p.name, "hosts": list(p.hosts), "path": p.path}
                           for p in PLATFORMS]}
 

@@ -44,8 +44,8 @@ def start(api, **extra):
     return response.json()
 
 
-def test_only_managed_https_accepts_requests_and_only_admin_sees_them(api, admin, store, client):
-    assert client.post("https://testserver" + START, json=DEVICE).status_code == 401
+def test_only_managed_https_accepts_requests_and_only_admin_sees_them(api, admin, store):
+    assert api.post(START, headers=bearer("home-test-key"), json=DEVICE).status_code == 403
     assert api.post("http://testserver" + START, json=DEVICE).status_code == 403
     p = start(api, requested_targets=["work"])
     assert p["home_id"] == store.home_id and p["expires_in_seconds"] == 300
