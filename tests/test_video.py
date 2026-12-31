@@ -1,0 +1,314 @@
+"""视频链接转写、按原号续查和交付续期。节点与站点均为合成响应。"""
+
+import json
+import sqlite3
+import time
+from pathlib import Path
+
+import httpx
+import pytest
+
+from home_service import recovery
+
+from .conftest import bearer
+from .test_catalog import ADMIN, CATALOG, admin, approve_voice, beer, change, identities, managed
+from .test_delivery import ack
+from .test_inbox import confirm, submit
+from .test_managed_transcription import Voice, prepare, until, voice
+
+NAME = "video.transcribe"
+OPS = "/admin/v1/operations"
+URL = "https://www.bilibili.com/video/BV1xx411c7mD?p=2"
+
+
+@pytest.fixture
+def site(voice, monkeypatch):
+    voice.capability["platforms"] = ["bilibili", "youtube", "x", "zhihu"]
+    voice.capability["link_readiness"] = {key: {"asr": True, "asr_without_diarization": True, "subtitles": False}
+                                          for key in voice.capability["platforms"]}
+    voice.source = {"type": "url", "url": URL, "platform": "bilibili", "title": "合成 标题", "author": "作者",
+                    "duration_ms": 61000, "text_source": "asr", "part": 2, "part_title": "第二集", "page_url": None}
+    voice.bodies = []
+    voice.create_status = 201
+
+    async def respond(request):
+        if request.method == "POST" and request.url.path == "/v1/jobs":
+            voice.calls.append("/v1/jobs")
+            voice.bodies.append(json.loads(request.content))
+            if voice.timeout == "/v1/jobs":
+                raise httpx.ReadTimeout("synthetic")
+            if voice.create_status != 201:
+                return httpx.Response(voice.create_status, json={"error_code": "UNSUPPORTED_URL", "stage": "request"})
+            return httpx.Response(201, json={"id": "job-42", "kind": "transcription", "status": "queued",
+                                             "source": voice.source | {"text_source": "platform_pending"},
+                                             "retryable": False})
+        return await voice.respond(request)
+
+    monkeypatch.setattr(httpx, "AsyncHTTPTransport", lambda **kwargs: httpx.MockTransport(respond))
+    return voice
+
+
+def grant(client, admin, name=NAME, target="work"):
+    view = client.get(OPS, headers=bearer(admin)).json()
+    op = next(op for op in view["operations"] if op["operation"] == name)
+    response = client.post(OPS + "/grant", headers=bearer(admin), json=dict(
+        operation=name, revision=view["revision"], app="beer", target=target, offer_digest=op["offer_digest"]))
+    assert response.status_code == 200, response.text
+
+
+def offered(client, beer, name=NAME):
+    return next(op for op in client.get(CATALOG, headers=beer).json()["operations"] if op["id"] == name)
+
+
+def form(client, beer, url=URL, **options):
+    return dict(operation=NAME, major=1, offer_revision=offered(client, beer)["offer_revision"],
+                delivery_target="work", input={"kind": "link.url", "url": url}, options=options)
+
+
+def start(client, admin, beer, url=URL, **options):
+    approve_voice(client, admin)
+    grant(client, admin)
+    intent = form(client, beer, url, **options)
+    plan = client.post("/v1/plans", headers=beer, json=intent)
+    assert plan.status_code == 200, plan.text
+    plan = plan.json()
+    assert confirm(client, beer, plan).status_code == 200
+    body = dict(intent, plan_id=plan["plan_id"], request_id="one")
+    response = submit(client, beer, body)
+    assert response.status_code == 202, response.text
+    assert submit(client, beer, body).json()["run_id"] == response.json()["run_id"]
+    return response.json()
+
+
+def contents(client, beer, run):
+    result = client.get(run["status_url"] + "/result", headers=beer).json()
+    return result, {a["role"]: client.get("/v1/artifacts/" + a["id"] + "/content", headers=beer).content
+                    for a in result["artifacts"]}
+
+
+@pytest.mark.parametrize("url,platform", [
+    (URL, "bilibili"), ("https://b23.tv/abc123", "bilibili"), ("https://www.youtube.com/watch?v=a1", "youtube"),
+    ("https://youtu.be/a1", "youtube"), ("https://www.zhihu.com/zvideo/123", "zhihu")])
+def test_supported_link_is_transcribed_and_delivered_with_verified_source(site, admin, beer, url, platform):
+    site.source.update(url=url, platform=platform)
+    site.status = "succeeded"
+    with managed() as client:
+        run = start(client, admin, beer, url)
+        assert until(client, beer, run, lambda r: r["status"] == "succeeded")["step"] == "transcription"
+        result, files = contents(client, beer, run)
+        assert result["source"] == json.loads(files["source.json"]) == dict(
+            kind="link.url", content_kind="video", url=url, platform=platform, title="合成 标题", author="作者",
+            duration_ms=61000, text_source="asr", part=2, part_title="第二集", verified=True)
+        assert files["transcript.md"].decode() == site.exports["md"][1]
+        assert files["subtitles.srt"].decode() == site.exports["srt"][1] and result["missing"] == []
+    assert site.bodies == [{"kind": "transcription", "source": {"type": "url", "url": url},
+                            "options": {"prefer": "asr"}}]
+
+
+@pytest.mark.parametrize("url", [
+    "https://www.youtube.com/", "https://user@www.youtube.com/watch?v=1", "https://www.youtube.com:444/watch?v=1",
+    "https://www.zhihu.com/question/1", "https://x.com/a/status/1", "https://example.org/v",
+    "https://www.youtube.com/redirect?q=https://example.org", "看这个 https://b23.tv/a", "https://b23.tv/ a"])
+def test_unsupported_link_rejected_before_any_plan(site, admin, beer, url):
+    with managed() as client:
+        approve_voice(client, admin)
+        grant(client, admin)
+        response = client.post("/v1/plans", headers=beer, json=form(client, beer, url))
+        assert response.status_code == 400 and response.json()["code"] == "UNSUPPORTED_LINK"
+        assert not site.bodies
+
+
+def test_readiness_changes_do_not_invalidate_grant_and_are_explained(site, admin, beer):
+    site.capability["link_readiness"]["youtube"] = {"asr": False, "asr_without_diarization": False, "subtitles": False}
+    with managed() as client:
+        approve_voice(client, admin)
+        grant(client, admin)
+        before = offered(client, beer)
+        assert before["input"]["unavailable"] == [{"platform": "youtube", "reason": "site_unready"}]
+        blocked = client.post("/v1/plans", headers=beer, json=form(client, beer, "https://youtu.be/a"))
+        assert blocked.status_code == 409 and blocked.json()["code"] == "PLATFORM_UNAVAILABLE"
+        site.capability["link_readiness"]["youtube"].update(asr=True)
+        site.capability["link_readiness"]["bilibili"].update(asr=False, subtitles=True)
+        change(client, admin, "test", client.get(ADMIN, headers=bearer(admin)).json()["connections"][0]["revision"])
+        after = offered(client, beer)
+        assert after["input"]["unavailable"] == [{"platform": "bilibili", "reason": "subtitles_only"}]
+        assert after["offer_revision"] == before["offer_revision"]
+        assert client.post("/v1/plans", headers=beer, json=form(client, beer)).status_code == 409
+        assert client.post("/v1/plans", headers=beer, json=form(client, beer, prefer_subtitles=True)).status_code == 200
+
+
+@pytest.mark.parametrize("name", [NAME, "text.summarize"])
+def test_offer_matches_offline_contract(site, admin, beer, name):
+    from home_service import summary, video
+
+    sample = json.loads((Path(__file__).parents[1] / "contracts/v1/operations.json").read_text())[name]
+    if name == NAME:
+        offer = video.offer({"speech.transcribe": site.capability})
+    else:
+        offer = summary.offer({name: {"model": "example/a"}})
+    assert offer == sample
+
+
+TABLES = ["home_transcription_attempts", "home_essay_attempts", "home_jobs", "home_article_steps", "home_link_video"]
+
+
+@pytest.mark.parametrize("table", TABLES)
+@pytest.mark.parametrize("state,reason,job,resumed", [
+    ("waiting", "node_unverified", "j1", True), ("failed", "read_interrupted", "j1", True),
+    ("waiting", "submission_unknown", None, False), ("waiting", "submission_unknown", "j1", False),
+    ("waiting", "approval_required", "j1", False), ("failed", "transcription_failed", "j1", False)])
+def test_every_operation_resumes_only_known_jobs(identities, tmp_path, table, state, reason, job, resumed):
+    path = tmp_path / "home.sqlite3"
+    managed()
+    with sqlite3.connect(path) as db:
+        db.execute("""INSERT INTO home_inbox_plans(plan_id,device_id,app,target,offer_revision,size,sha256,expires,
+            digest,run_id,accepted_at) VALUES ('p','d','beer','work','o',1,'s',0,'x','r',?)""", (time.time() - 600,))
+        extra = {"home_transcription_attempts": {"step_request_id": "k"},
+                 "home_article_steps": {"step": "collect"}, "home_link_video": {"step": "transcription"}}.get(table, {})
+        for attempt, fields in ((1, dict(state="failed", reason="read_interrupted", job_id="old")),
+                                (2, dict(state=state, reason=reason, job_id=job))):
+            values = {"run_id": "r", "attempt": attempt, "next_check": time.time() - 200, **fields, **extra}
+            if "step_request_id" in values:
+                values["step_request_id"] += str(attempt)
+            db.execute(f"INSERT INTO {table}({','.join(values)}) VALUES ({','.join('?' * len(values))})",
+                       tuple(values.values()))
+        recovery.resume(db)
+        rows = db.execute(f"SELECT state,job_id FROM {table} ORDER BY attempt").fetchall()
+        assert rows == [("failed", "old"), ("running" if resumed else state, job)]
+
+
+def test_platform_subtitles_only_when_requested(site, admin, beer):
+    site.source["text_source"] = "platform_manual"
+    site.status = "succeeded"
+    with managed() as client:
+        run = start(client, admin, beer, prefer_subtitles=True)
+        until(client, beer, run, lambda r: r["status"] == "succeeded")
+        assert contents(client, beer, run)[0]["source"]["text_source"] == "platform_manual"
+    assert "options" not in site.bodies[0]
+
+
+@pytest.mark.parametrize("field,value", [
+    ("url", "https://www.bilibili.com/video/other"), ("platform", "youtube"), ("text_source", "platform_auto"),
+    ("title", 1), ("duration_ms", -1)])
+def test_mismatched_source_is_never_delivered(site, admin, beer, field, value):
+    with managed() as client:
+        run = start(client, admin, beer)
+        until(client, beer, run, lambda _: "/v1/jobs/job-42" in site.calls)
+        site.source[field] = value
+        site.status = "succeeded"
+        state = until(client, beer, run, lambda r: r["status"] == "waiting")
+        assert state["reason"] == "node_unverified"
+        assert not client.get("/v1/deliveries", headers=beer).json()["deliveries"]
+
+
+@pytest.mark.parametrize("code,reason", [
+    ("VIDEO_LOGIN_REQUIRED", "login_required"), ("DOWNLOAD_TIMEOUT", "download_failed"),
+    ("NO_AUDIO_STREAM", "no_audio"), ("SOMETHING_ELSE", "transcription_failed")])
+def test_node_failure_reports_stable_reason_and_retries_same_job(site, admin, beer, code, reason):
+    site.status = "failed"
+    site.job_fields = {"error_code": code, "message": "private detail"}
+    with managed() as client:
+        run = start(client, admin, beer)
+        state = until(client, beer, run, lambda r: r["status"] == "failed")
+        assert state["reason"] == reason and state["retryable"] and "private" not in str(state)
+        assert client.post(run["status_url"] + "/retry", headers=beer, json={"attempt": 1}).status_code == 202
+        until(client, beer, run, lambda r: r["attempt"] == 2 and r["status"] == "failed")
+        assert site.calls.count("/v1/jobs") == site.calls.count("/v1/jobs/job-42/retry") == 1
+
+
+def test_node_rejecting_link_or_silent_video_is_final(site, admin, beer):
+    site.create_status = 400
+    with managed() as client:
+        run = start(client, admin, beer)
+        state = until(client, beer, run, lambda r: r["status"] == "failed")
+        assert state["reason"] == "link_rejected" and not state["retryable"]
+
+
+def test_video_without_speech_is_reported(site, admin, beer):
+    site.status = "succeeded"
+    site.result.update(text="", segments=[], paragraphs=[])
+    with managed() as client:
+        run = start(client, admin, beer)
+        assert until(client, beer, run, lambda r: r["status"] == "failed")["reason"] == "no_speech"
+
+
+def test_unknown_acceptance_is_never_resubmitted_by_restart_or_recheck(site, admin, beer, monkeypatch):
+    site.timeout = "/v1/jobs"
+    with managed() as client:
+        run = start(client, admin, beer)
+        until(client, beer, run, lambda r: r["status"] == "waiting")
+    monkeypatch.setattr(recovery, "INTERVAL", 0)
+    site.timeout = None
+    with managed() as client:
+        assert client.post(run["status_url"] + "/recheck", headers=beer).json()["reason"] == "submission_unknown"
+        recovery.sweep(client.app.state.inbox)
+        time.sleep(.5)
+        assert client.get(run["status_url"], headers=beer).json()["reason"] == "submission_unknown"
+        assert site.calls.count("/v1/jobs") == 1
+
+
+def test_restart_continues_known_job(site, admin, beer):
+    with managed() as client:
+        run = start(client, admin, beer)
+        until(client, beer, run, lambda _: "/v1/jobs/job-42" in site.calls)
+    site.status = "succeeded"
+    with managed() as client:
+        until(client, beer, run, lambda r: r["status"] == "succeeded")
+    assert site.calls.count("/v1/jobs") == 1
+
+
+def age(tmp_path, seconds, column="next_check"):
+    with sqlite3.connect(tmp_path / "home.sqlite3") as db:
+        for table in ("home_transcription_attempts", "home_jobs"):
+            db.execute(f"UPDATE {table} SET {column}={column}-?", (seconds,))
+
+
+@pytest.mark.parametrize("manual", [True, False])
+def test_recording_resumes_after_long_outage_without_new_job(voice, admin, beer, tmp_path, monkeypatch, manual, identities):
+    other = bearer(identities.approve_device(admin, app="beer", targets=["work"]))
+    with managed() as client:
+        run = submit(client, beer, prepare(client, admin, beer)).json()
+        until(client, beer, run, lambda _: "/v1/jobs/job-42" in voice.calls)
+        with sqlite3.connect(tmp_path / "home.sqlite3") as db:
+            db.execute("UPDATE home_transcription_attempts SET state='waiting', reason='node_unverified', next_check=?",
+                       (time.time(),))
+    voice.status = "succeeded"
+    with managed() as client:
+        inbox = client.app.state.inbox
+        recovery.sweep(inbox)
+        assert client.get(run["status_url"], headers=beer).json()["status"] == "waiting"
+        if manual:
+            assert client.post(run["status_url"] + "/recheck", headers=other).status_code == 403
+            assert client.post(run["status_url"] + "/recheck", headers=beer).status_code == 202
+        else:
+            age(tmp_path, 121)
+            recovery.sweep(inbox)
+        until(client, beer, run, lambda r: r["status"] == "succeeded")
+        assert voice.calls.count("/v1/jobs") == voice.calls.count("/v1/files") == 1
+
+
+def test_cancelled_run_is_not_resumed(site, admin, beer, tmp_path):
+    with managed() as client:
+        run = start(client, admin, beer)
+        until(client, beer, run, lambda _: "/v1/jobs/job-42" in site.calls)
+        cancelled = client.post(run["status_url"] + "/cancel", headers=beer).json()
+        assert cancelled["reason"] == "remote_cancel_unavailable"
+        assert client.post(run["status_url"] + "/recheck", headers=beer).json() == cancelled
+
+
+def test_only_original_device_renews_unacknowledged_delivery(site, admin, beer, identities, tmp_path):
+    other = bearer(identities.approve_device(admin, app="beer", targets=["work"]))
+    site.status = "succeeded"
+    with managed() as client:
+        run = start(client, admin, beer)
+        until(client, beer, run, lambda r: r["status"] == "succeeded")
+        with sqlite3.connect(tmp_path / "home.sqlite3") as db:
+            db.execute("UPDATE home_original_deliveries SET expires_at=1")
+        [item] = client.get("/v1/deliveries", headers=beer).json()["deliveries"]
+        url = "/v1/deliveries/" + item["delivery_id"]
+        assert item["status"] == "expired" and client.get(url + "/result", headers=beer).status_code == 410
+        assert client.post(url + "/renew", headers=other).status_code == 403
+        assert client.post(url + "/renew", headers=beer).json()["status"] == "pending"
+        manifest = client.get(url + "/result", headers=beer).json()
+        assert ack(client, beer, manifest).status_code == 200
+        assert client.post(url + "/renew", headers=beer).status_code == 409

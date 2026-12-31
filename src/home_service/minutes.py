@@ -8,7 +8,7 @@ from fastapi.concurrency import run_in_threadpool
 
 from . import node_access
 from .inbox_files import Rejected
-from .registry import Unverified, check_read
+from .registry import MEDIA_FORMATS, Unverified, check_read
 
 
 VERSION = 1
@@ -18,7 +18,7 @@ PRIMARY = "transcript.md"
 
 
 def offer(caps):
-    return {"title": "会议纪要", "input": {"kind": "audio.file"},
+    return {"title": "会议纪要", "input": {"kind": "audio.file", "formats": list(MEDIA_FORMATS)},
             "options": [{"id": "subtitles", "type": "boolean", "default": False}],
             "required_outputs": [PRIMARY, "summary.md"], "optional_outputs": ["subtitles.srt"],
             "data_use": [{"material": "audio", "destination": "家庭语音服务"},

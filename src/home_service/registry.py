@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import os
 import re
 
 
@@ -19,6 +20,17 @@ def check_read(response):
     return response
 
 
+# 与语音节点按扩展名接收的媒体格式一致。节点清单不单列格式。
+MEDIA_FORMATS = ("wav", "m4a", "mp3", "flac", "ogg", "webm", "mp4", "mov", "mkv")
+DEFAULT_RECORDING_BYTES = 4 * 1024**3
+
+
+def recording_limit():
+    """部署可按磁盘与网络调整。写错时用默认值，不放大为不限。"""
+    value = os.getenv("HOME_MAX_RECORDING_BYTES", "").strip()
+    return int(value) if re.fullmatch(r"[1-9][0-9]{0,14}", value) else DEFAULT_RECORDING_BYTES
+
+
 def digest(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
 
@@ -33,7 +45,7 @@ def _speech(cap):
             and cap["data_use"] == ["node_local"] and "audio.file" in cap["accepts"]
             and {"transcript.md", "subtitles.srt"}.issubset(cap["produces"])
             and type(limit) is int and limit > 0 and not cap.get("requires")):
-        return min(limit, 500 * 1024 * 1024)
+        return min(limit, recording_limit())
     return None
 
 
@@ -144,6 +156,13 @@ def _details(cap):
             if not _names(cap[key]):
                 raise Unverified
             details[key] = cap[key]
+    if "link_readiness" in cap:
+        ready = cap["link_readiness"]
+        if (not isinstance(ready, dict) or len(ready) > 64 or not all(map(_name, ready))
+                or any(not isinstance(v, dict) or type(v.get("asr")) is not bool
+                       or type(v.get("subtitles")) is not bool for v in ready.values())):
+            raise Unverified
+        details["link_readiness"] = {k: {"asr": v["asr"], "subtitles": v["subtitles"]} for k, v in ready.items()}
     if "limits" in cap:
         limits = cap["limits"]
         if any(not _name(k) or type(v) is not int or v <= 0 for k, v in limits.items()):

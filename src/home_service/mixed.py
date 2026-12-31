@@ -363,6 +363,8 @@ async def process(inbox, row):
     if row["state"] == "publishing":
         return await run_in_threadpool(publish, inbox, row)
     if row["state"] == "dispatching":
+        if row["step"] == "refresh":
+            return await run_in_threadpool(record, inbox, row, "failed", reason="resolve_interrupted", retryable=True)
         return await run_in_threadpool(record, inbox, row, "waiting", reason="submission_unknown")
     if row["state"] == "pending":
         checked_page(json.loads(row["payload"])["input"]["url"], json.loads(row["resolved"]))

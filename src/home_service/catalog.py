@@ -149,6 +149,10 @@ def _admin_view(db, snapshot, slot):
                 SELECT v.state FROM home_link_video v JOIN home_operation_runs o USING(run_id)
                 WHERE v.attempt=(SELECT max(attempt) FROM home_link_video WHERE run_id=v.run_id)
                   AND json_extract(o.snapshot, '$.nodes.beebox.instance')=:instance
+                UNION ALL
+                SELECT replace(j.state, 'queued', 'pending') FROM home_jobs j JOIN home_operation_runs o USING(run_id)
+                WHERE j.attempt=(SELECT max(attempt) FROM home_jobs WHERE run_id=j.run_id)
+                  AND json_extract(o.snapshot, '$.nodes.beebox.instance')=:instance
             )""", {"instance": snapshot["instance_id"]}).fetchone()
         snapshot.update(bound_jobs=active, waiting=waiting)
     return {k: v for k, v in snapshot.items() if not k.startswith("_")}
@@ -293,7 +297,8 @@ class Catalog:
         else:
             if manifest := voice.get("_manifest"):
                 offer = {"id": "audio.transcribe", "major": 1, "title": "录音转写", "state": "ready",
-                         "input": {"kind": "audio.file", "max_bytes": manifest["limit"]},
+                         "input": {"kind": "audio.file", "max_bytes": manifest["limit"],
+                                   "formats": list(registry.MEDIA_FORMATS)},
                          "options": [{"id": "subtitles", "type": "boolean", "default": False}],
                          "required_outputs": ["transcript.md"], "optional_outputs": ["subtitles.srt"],
                          "data_use": [{"material": "audio", "destination": "家庭语音服务"}],

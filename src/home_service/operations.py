@@ -7,7 +7,7 @@ from fastapi import Request
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse
 
-from . import article, managed_essay, minutes, mixed, registry, template_admin
+from . import article, managed_essay, minutes, mixed, registry, summary, template_admin, video
 from .catalog import Grant, _version, invalid_change
 from .identity import bearer, is_current_admin
 from .inbox_files import Rejected
@@ -19,7 +19,11 @@ BUILTINS = {
     "link.organize": mixed,
     "meeting.minutes": minutes,
     "research.essay": managed_essay,
+    "text.summarize": summary,
+    "video.transcribe": video,
 }
+# 材料先走文件上传，其余操作在 JSON 中直接提交输入。
+FILE_OPERATIONS = ("meeting.minutes", "text.summarize")
 
 
 class OperationGrant(Grant):
@@ -47,16 +51,20 @@ def binding(db, inbox, name):
         return
     catalog = inbox.catalog
     nodes = {}
-    for node in (("brew", "beebox") if getattr(module, "VOICE", False) else ("brew",)):
+    # 第一个节点提供本操作的能力和型号，其余节点只需核准并就绪。
+    names = getattr(module, "NODES", ("brew", "beebox") if getattr(module, "VOICE", False) else ("brew",))
+    for node in names:
         snapshot = catalog.read(db, node)
         if (snapshot["state"] != "approved" or snapshot["health"] != "healthy"
                 or not snapshot.get("instance_id") or snapshot.get("conflict")):
             return
         nodes[node] = {"instance": snapshot["instance_id"], "fingerprint": catalog.fingerprints[node],
                        "approved": snapshot["_approval"], "denial": snapshot.get("_denial")}
+        if node == names[0]:
+            primary = snapshot
         if node == "brew":
-            brew = snapshot
-        elif manifest := snapshot.get("_manifest"):
+            continue
+        if manifest := snapshot.get("_manifest"):
             if name == "link.organize" and not any(
                     c["id"] == "speech.transcribe" and "media.direct" in c["accepts"]
                     for c in snapshot["capabilities"]):
@@ -67,24 +75,26 @@ def binding(db, inbox, name):
 
     required = set(module.CAPABILITIES)
     allowed = required.union(getattr(module, "OPTIONAL", ()))
-    approved = {c["id"]: c for c in brew["capabilities"] if c["id"] in allowed and c["supported"]
+    approved = {c["id"]: c for c in primary["capabilities"] if c["id"] in allowed and c["supported"]
                 and c["approval"] == "approved" and registry.MODEL_HEADERS.get(c["id"], {}).keys() <= c.keys()}
     caps = {key: cap for key, cap in approved.items() if cap["ready"]}
     if not required <= caps.keys():
         return
-    spec = _spec(name, module, template, caps, nodes, brew)
+    spec = _spec(name, module, template, caps, nodes, primary)
+    if spec and hasattr(module, "unavailable"):
+        spec["unavailable"] = module.unavailable(caps, spec["offer"])
     if spec and name == "article.save" and "image.read" in approved and "image.read" not in caps:
         # 仅就绪状态变化时，原完整授权仍覆盖纯采集。按当前身份、型号和审批代次重算完整摘要。
-        spec["full_digest"] = _spec(name, module, template, approved, nodes, brew)["offer_digest"]
+        spec["full_digest"] = _spec(name, module, template, approved, nodes, primary)["offer_digest"]
     return spec
 
 
-def _spec(name, module, template, caps, nodes, brew):
+def _spec(name, module, template, caps, nodes, primary):
     if not (offer := module.offer(caps)):
         return
     if name == "meeting.minutes":
         offer["input"]["max_bytes"] = nodes["beebox"]["speech"]["limit"]
-    versions = {key: [cap["version"], brew.get("_reviews", {}).get(key)] for key, cap in caps.items()}
+    versions = {key: [cap["version"], primary.get("_reviews", {}).get(key)] for key, cap in caps.items()}
     models = {key: {header: caps[key][field] for field, header in registry.MODEL_HEADERS[key].items()}
               for key in caps.keys() & registry.MODEL_HEADERS.keys()}
     digest = _version(name, template, offer, nodes, versions, models)
@@ -102,7 +112,10 @@ def offers(db, inbox, user):
         targets = {target: epoch for target, epoch, version in grants
                    if target in user.targets and version in (digest, spec.get("full_digest"))}
         if targets:
-            result.append({**spec["offer"], "id": name, "major": 1, "state": "ready", "approval": "per_run",
+            offer = spec["offer"]
+            if spec.get("unavailable"):
+                offer = {**offer, "input": {**offer["input"], "unavailable": spec["unavailable"]}}
+            result.append({**offer, "id": name, "major": 1, "state": "ready", "approval": "per_run",
                            "delivery_targets": sorted(targets),
                            "offer_revision": _version(user.device_id, user.app, digest, targets)})
     return result
@@ -211,7 +224,7 @@ def invalidate_destination(db, inbox, row, capability):
                                                 headers, saved["versions"][capability])
 
 
-def _slot(db, inbox, row, node):
+def node_slot(db, inbox, row, node):
     source = original(db, row)["nodes"].get(node)
     # 仅已受理的视频按原编号续查，待重试的写操作不能借用排空槽。
     if (node == "beebox" and source and row["state"] == "running" and row["job_id"]
@@ -226,11 +239,11 @@ def _slot(db, inbox, row, node):
 
 
 def brew_slot(db, inbox, row):
-    return _slot(db, inbox, row, "brew")
+    return node_slot(db, inbox, row, "brew")
 
 
 def voice_slot(db, inbox, row):
-    return _slot(db, inbox, row, "beebox")
+    return node_slot(db, inbox, row, "beebox")
 
 
 def authorized(db, inbox, row):

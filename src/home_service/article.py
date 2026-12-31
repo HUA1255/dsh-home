@@ -473,6 +473,8 @@ async def process(inbox, row):
     if row["state"] == "publishing":
         return await run_in_threadpool(without_vision, inbox, row)
     if row["state"] == "dispatching":
+        if row["step"] == "resolve":
+            return await run_in_threadpool(record, inbox, row, "failed", reason="resolve_interrupted", retryable=True)
         return await run_in_threadpool(record, inbox, row, "waiting", reason="submission_unknown")
     with inbox.store.transaction(write=False) as db:
         slot = operations.brew_slot(db, inbox, row)
@@ -588,6 +590,9 @@ def pause(inbox, row, exc, *, active=active, update=update):
     with inbox.store.transaction() as db:
         if current := active(db, row):
             if current["state"] == "dispatching":
+                if "step" in current.keys() and current["step"] in ("resolve", "refresh"):
+                    # 解析是同步读取，节点不建任务。回执丢失时重新解析不会产生重复任务。
+                    return update(db, current, "failed", reason="resolve_interrupted", retryable=True)
                 return update(db, current, "waiting", reason="submission_unknown")
             storage = current["reason"] in ("insufficient_storage", "storage_unavailable")
             full = (isinstance(exc, Rejected) and exc.status == 507
