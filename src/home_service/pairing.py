@@ -1,6 +1,7 @@
 """独立托管服务的配对与续期。只有管理路由能指定设备的应用与目标。"""
 
 import json
+import re
 import secrets
 import time
 import uuid
@@ -203,7 +204,7 @@ def revoke(db, device_id, reason):
     db.execute("UPDATE home_installations SET refresh_digest=NULL WHERE device_id=?", (device_id,))
 
 
-def renew(store, token):
+def renew(store, token, key=None):
     with store.transaction() as db:
         now = time.time()
         row = db.execute("""SELECT device_id, app, refresh_until FROM home_installations JOIN home_devices USING(device_id)
@@ -211,6 +212,14 @@ def renew(store, token):
         if not row:
             spent = db.execute("SELECT device_id FROM home_spent_refresh WHERE digest=? AND valid_until>?",
                                (_digest(token), now)).fetchone()
+            if spent and key:
+                # 续期编号随首次请求由设备保存，对得上且新凭据还没用过，就是丢响应后的重试。
+                tokens = issue_device_tokens(refreshable=True, previous=token, key=key)
+                pending = db.execute("""SELECT app FROM home_installations JOIN home_devices USING(device_id)
+                                        WHERE device_id=? AND refresh_digest=?""",
+                                     (spent["device_id"], _digest(tokens["refresh_token"]))).fetchone()
+                if pending:
+                    return activate(store, db, spent["device_id"], pending["app"], tokens, now)
             if spent:
                 revoke(db, spent["device_id"], "refresh_replay")
             return error(401, "UNAUTHORIZED")
@@ -222,12 +231,16 @@ def renew(store, token):
             return error(429, "RATE_LIMITED", 60)
         db.execute("""INSERT INTO home_spent_refresh(digest, device_id, valid_until, spent_at)
                       VALUES (?, ?, ?, ?)""", (_digest(token), device_id, row["refresh_until"], now))
-        tokens = issue_device_tokens(refreshable=True, previous=token)
-        db.execute("UPDATE home_devices SET session_digest=?, expires_at=? WHERE device_id=?",
-                   (_digest(tokens["access_token"]), now + tokens["expires_in"], device_id))
-        db.execute("UPDATE home_installations SET refresh_digest=?, refresh_until=? WHERE device_id=?",
-                   (_digest(tokens["refresh_token"]), now + tokens["refresh_expires_in"], device_id))
-        return issued(store, device_id, row["app"], tokens)
+        tokens = issue_device_tokens(refreshable=True, previous=token, key=key)
+        return activate(store, db, device_id, row["app"], tokens, now)
+
+
+def activate(store, db, device_id, app, tokens, now):
+    db.execute("UPDATE home_devices SET session_digest=?, expires_at=? WHERE device_id=?",
+               (_digest(tokens["access_token"]), now + tokens["expires_in"], device_id))
+    db.execute("UPDATE home_installations SET refresh_digest=?, refresh_until=? WHERE device_id=?",
+               (_digest(tokens["refresh_token"]), now + tokens["refresh_expires_in"], device_id))
+    return issued(store, device_id, app, tokens)
 
 
 def mount_pairings(root: FastAPI, admin: FastAPI, store: IdentityStore):
@@ -291,7 +304,10 @@ def mount_pairings(root: FastAPI, admin: FastAPI, store: IdentityStore):
     def refresh(request: Request):
         if request.scope["scheme"] != "https":
             return error(403, "FORBIDDEN")
-        return renew(store, bearer(request))
+        keys = request.headers.getlist("idempotency-key")
+        if keys and (len(keys) > 1 or not re.fullmatch(r"[A-Za-z0-9_-]{43}", keys[0])):
+            return error(400, "INVALID_REQUEST")
+        return renew(store, bearer(request), *keys)
 
     @admin.post("/v1/devices/{device_id}/revoke")
     def revoke_device(request: Request, device_id: str):
