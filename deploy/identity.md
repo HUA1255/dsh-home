@@ -20,7 +20,7 @@
 
 1. 核对 [Tailscale HTTPS](https://tailscale.com/docs/how-to/set-up-https-certificates) 和 MagicDNS 已启用，接受证书透明度日志会公开完整设备域名。核对 tailnet 访问规则只允许预期客户端访问 443。检查 `tailscale serve status`、`tailscale funnel status` 和本机监听，确认 443 与回环 8788 没有冲突。禁止启用 Funnel 或其他公网映射。
 2. 确认能访问或占用回环端口的本机进程都可信。[Serve](https://github.com/tailscale/tailscale/blob/main/ipn/ipnlocal/serve.go) 必须按实际连接覆盖 `X-Forwarded-Proto`。[Uvicorn](https://uvicorn.dev/settings/) 只信任来自 `127.0.0.1` 的转发头，无法区分同机进程。home 忽略代理身份头。配对申请和管理页面外壳可在 HTTPS 下匿名访问。读取管理数据和执行管理动作必须出示独立管理员凭据。
-3. 以服务账号登录图形会话，在独立部署的仓库根目录执行 `uv sync --frozen --no-dev`。将[用户级 LaunchAgent 模板](org.example.home-identity.plist)复制到该账号的 `~/Library/LaunchAgents/`，仅允许本人修改。分别替换 Uvicorn 可执行文件和已升级 SQLite 文件的绝对路径。模板关闭访问日志，只需 `HOME_DB_PATH`，不加载旧配置。独立工厂 `home_service.identity:create_managed_app` 要求已有完成身份升级的数据库，启动时会增建配对、目录、收件、转写、通知和交付所需的表。托管入口只运行一个进程，启动收件清理和独立的转写调度，不挂载旧业务路由，也不启动旧任务调度或旧健康轮询。模板不含节点配置，转写另按[节点预设](../docs/archive/catalog.md)在受保护环境中配置。
+3. 以服务账号登录图形会话，在独立部署的仓库根目录执行 `uv sync --frozen --no-dev`。macOS 按可执行文件分别授予局域网访问权限，升级时用 `--python` 沿用原来的 Python，否则连接局域网内的 NAS 会失败。将[用户级 LaunchAgent 模板](org.example.home-identity.plist)复制到该账号的 `~/Library/LaunchAgents/`，仅允许本人修改。分别替换 Uvicorn 可执行文件和已升级 SQLite 文件的绝对路径。模板关闭访问日志，只需 `HOME_DB_PATH`，不加载旧配置。独立工厂 `home_service.identity:create_managed_app` 要求已有完成身份升级的数据库，启动时会增建配对、目录、收件、转写、通知和交付所需的表。托管入口只运行一个进程，启动收件清理和独立的转写调度，不挂载旧业务路由，也不启动旧任务调度或旧健康轮询。模板不含节点配置，转写另按[节点预设](../docs/archive/catalog.md)在受保护环境中配置。
 4. 在私人终端加载并检查监听。只有确认监听进程是本次启动的 Uvicorn，且仅绑定 `127.0.0.1:8788`，才继续。
 
    ```sh
