@@ -188,14 +188,23 @@ class Inbox:
                 if column not in existing:
                     db.execute(f"ALTER TABLE home_inbox_plans ADD COLUMN {column} {definition}")
 
-            # 单进程启动时已无在途请求。只丢弃尚未完成收件的分块，已校验的录音按原号续传。
+            # 落盘后可能还未来得及标记 archiving。单进程启动时核验完整性，只清理残件。
             for row in db.execute("""SELECT * FROM home_inbox_plans
                     WHERE archive_state='writing' AND ready=0""").fetchall():
-                self.files.remove(row)
+                try:
+                    self.files.check(row)
+                except FileNotFoundError:
+                    pass
+                except Rejected as exc:
+                    if exc.code != "FILE_CHANGED":
+                        raise
+                    self.files.remove(row)
+                else:
+                    continue
                 db.execute("""UPDATE home_inbox_plans SET file_id=NULL, archive_state=NULL
                             WHERE plan_id=?""", (row["plan_id"],))
             db.execute("""UPDATE home_inbox_plans SET archive_state='retry'
-                        WHERE archive_state='archiving' AND ready=0""")
+                        WHERE archive_state IN ('writing','archiving') AND ready=0""")
             db.execute("""CREATE INDEX IF NOT EXISTS inbox_expiry ON home_inbox_plans(expires)
                 WHERE run_id IS NULL""")
             db.execute("""CREATE INDEX IF NOT EXISTS inbox_uploads ON home_inbox_plans(size)

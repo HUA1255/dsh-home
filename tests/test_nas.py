@@ -1,8 +1,10 @@
 """托管 HTTPS 入口和隔离的 WebDAV、语音、内容服务。"""
 
+import json
 import socket
 import sqlite3
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from threading import Thread
 from urllib.parse import urlsplit
 
@@ -17,6 +19,12 @@ NAS = {"material": "audio", "destination": "家庭 NAS（录音原件）"}
 
 
 @pytest.fixture
+def nas_contract():
+    sample = Path(__file__).parents[1] / "contracts/v1/nas.json"
+    return json.loads(sample.read_text(encoding="utf-8"))
+
+
+@pytest.fixture
 def configured(monkeypatch):
     monkeypatch.setenv("HOME_WEBDAV_URL", "http://127.0.0.1:31417/dav")
     monkeypatch.setenv("HOME_WEBDAV_USER", "example-user")
@@ -25,18 +33,20 @@ def configured(monkeypatch):
 
 
 def test_recording_plans_bind_archive_but_model_grants_survive_storage_change(
-        configured, brew, admin, beer, monkeypatch):
+        configured, brew, admin, beer, monkeypatch, nas_contract):
     with managed() as client:
         form = setup_nodes(client, admin, beer)
         grant(client, admin)
         audio, minutes = offers(client, beer)
         prior = []
         for op in (audio, minutes):
+            example = nas_contract[op["id"]]
+            assert op["data_use"] == example["data_use"]
             assert op["data_use"][-1] == NAS
             assert "example-password" not in str(op)
             form.update(operation=op["id"], offer_revision=op["offer_revision"])
             plan = client.post("/v1/plans", headers=beer, json=form).json()
-            assert plan["disclosures"] == op["data_use"]
+            assert plan["disclosures"] == example["disclosures"] == op["data_use"]
             assert confirm(client, beer, plan).status_code == 200
             prior.append(plan)
     monkeypatch.setenv("HOME_WEBDAV_ROOT", "new-archive")
@@ -161,13 +171,14 @@ def test_verified_recordings_are_archived_once_before_dispatch(
 
 @pytest.mark.parametrize("method", ["drop_put", "drop_move"])
 def test_lost_response_retains_local_and_recovers_same_request_after_restart(
-        method, dav, brew, voice, admin, beer, tmp_path):
+        method, dav, brew, voice, admin, beer, tmp_path, nas_contract):
     setattr(dav, method, True)
     with managed() as client:
         plan, form = approved(client, admin, beer)
         result = upload(client, beer, plan)
-        assert result.status_code == 503
-        assert result.json() == {"code": "ARCHIVE_UNAVAILABLE", "retryable": True}
+        failure = nas_contract["upload_failure"]
+        assert result.status_code == failure["status"] == 503
+        assert result.json() == failure["body"] == {"code": "ARCHIVE_UNAVAILABLE", "retryable": True}
         assert lookup(client, beer) == []
         [local] = (tmp_path / "home.sqlite3.inbox").iterdir()
         assert local.read_bytes() == b"original"
@@ -277,15 +288,18 @@ def test_migrating_local_uploads_preserves_receipts_and_never_backfills_without_
         assert voice.calls.count("/v1/jobs") == 1
 
 
-@pytest.mark.parametrize("interrupted", ["writing", "archiving"])
+@pytest.mark.parametrize(("interrupted", "content"), [
+    ("writing", b"orig"), ("writing", b"tampered"), ("writing", b"original"),
+    ("archiving", b"original"),
+])
 def test_startup_recovers_interrupted_upload_without_automatic_write(
-        dav, brew, admin, beer, tmp_path, interrupted):
+        dav, brew, admin, beer, tmp_path, interrupted, content):
     with managed() as client:
         plan, _ = approved(client, admin, beer)
     # 模拟进程被中止时磁盘上仅有在途记录及其本地文件。
     file_id = "a" * 32
     path = tmp_path / "home.sqlite3.inbox" / file_id
-    path.write_bytes(b"orig" if interrupted == "writing" else b"original")
+    path.write_bytes(content)
     db = sqlite3.connect(tmp_path / "home.sqlite3")
     db.execute("""UPDATE home_inbox_plans SET upload_id='up-1', file_id=?, archive_state=?
                 WHERE plan_id=?""", (file_id, interrupted, plan["plan_id"]))
@@ -294,5 +308,12 @@ def test_startup_recovers_interrupted_upload_without_automatic_write(
     with managed() as client:
         assert lookup(client, beer) == []
         assert not dav.requests
-        assert upload(client, beer, plan).status_code == 201
+        if content == b"original":
+            assert path.read_bytes() == content
+        else:
+            assert not path.exists()
+        result = upload(client, beer, plan)
+        assert result.status_code == 201
+        if content == b"original":
+            assert result.json() == {"file_id": file_id}
         assert list(dav.files.values()) == [b"original"]

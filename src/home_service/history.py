@@ -7,7 +7,7 @@ from contextlib import contextmanager
 
 from fastapi import APIRouter, Request
 
-from . import originals
+from . import nas, originals
 from .identity import current_device
 from .inbox import InboxRoute
 from .inbox_files import Rejected
@@ -68,7 +68,7 @@ def item(row):
     if kind == "recording":
         title = row["filename"] if originals.safe_filename(row["filename"]) else "录音"
     # 新托管原件与旧录音共用 WebDAV 根目录，不允许旧编号进入新命名空间。
-    has_audio = kind == "recording" and row["id"].lower() != "managed-v1" and originals.safe_filename(row["filename"])
+    has_audio = kind == "recording" and row["id"].lower() != nas.PREFIX.lower() and originals.safe_filename(row["filename"])
     return {"id": row["id"], "created_at": row["created_at"], "kind": kind,
             "has_audio": has_audio, "title": title}
 
