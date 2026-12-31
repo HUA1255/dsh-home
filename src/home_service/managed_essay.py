@@ -1,4 +1,4 @@
-"""研究短文。只共享旧版的参数规则，托管运行独立持久化。"""
+"""研究短文。在托管入口按设备授权提交。"""
 
 import asyncio
 import json
@@ -11,7 +11,7 @@ import httpx
 from fastapi.concurrency import run_in_threadpool
 from pydantic import AnyHttpUrl, BaseModel
 
-from . import article, essays, node_access, registry
+from . import article, node_access, registry
 from .inbox_files import Rejected
 
 VERSION = 1
@@ -20,9 +20,40 @@ MAX_REFERENCE_BYTES = 256 * 1024
 CAPABILITIES = ("research.essay",)
 
 
+PROMPT_MAX = 200          # Brew EssayJobRequest.prompt 的 maxLength
+AVOID_TITLES_MAX = 100    # Brew EssayJobRequest.avoid_titles 的 maxItems
+
+
+class InvalidEssayRequest(ValueError):
+    pass
+
+
+def parse_request(payload: dict) -> tuple[str, list[str]]:
+    """校验研究短文的输入和选项，返回 (prompt, avoid_titles)。限制和 Brew 一致，在 home 先拦下。"""
+    if not isinstance(payload, dict):
+        raise InvalidEssayRequest("请求体要是 JSON 对象")
+    prompt = payload.get("prompt")
+    if prompt is None:
+        prompt = ""
+    if not isinstance(prompt, str):
+        raise InvalidEssayRequest("prompt 要是字符串")
+    prompt = prompt.strip()
+    if len(prompt) > PROMPT_MAX:
+        raise InvalidEssayRequest(f"prompt 最多 {PROMPT_MAX} 个字")
+    titles = payload.get("avoid_titles")
+    if titles is None:
+        titles = []
+    if not isinstance(titles, list) or not all(isinstance(t, str) for t in titles):
+        raise InvalidEssayRequest("avoid_titles 要是字符串数组")
+    titles = [t.strip() for t in titles if t.strip()]
+    if len(titles) > AVOID_TITLES_MAX:
+        raise InvalidEssayRequest(f"avoid_titles 最多 {AVOID_TITLES_MAX} 条")
+    return prompt, titles
+
+
 def offer(caps):
-    return dict(title="研究短文", input={"kind": "essay.prompt", "max_chars": essays.PROMPT_MAX},
-                options=[{"id": "avoid_titles", "type": "string_list", "max_items": essays.AVOID_TITLES_MAX}],
+    return dict(title="研究短文", input={"kind": "essay.prompt", "max_chars": PROMPT_MAX},
+                options=[{"id": "avoid_titles", "type": "string_list", "max_items": AVOID_TITLES_MAX}],
                 required_outputs=[PRIMARY, "references.json"], optional_outputs=[],
                 data_use=[
                     {"material": "写作方向、避重标题和检索网页内容",
@@ -34,12 +65,12 @@ def offer(caps):
 def validate(input, options, offer):
     titles = options.get("avoid_titles", [])
     if (set(input) != {"prompt"} or not isinstance(input["prompt"], str)
-            or len(input["prompt"]) > essays.PROMPT_MAX or options.keys() - {"avoid_titles"}
-            or not isinstance(titles, list) or len(titles) > essays.AVOID_TITLES_MAX):
+            or len(input["prompt"]) > PROMPT_MAX or options.keys() - {"avoid_titles"}
+            or not isinstance(titles, list) or len(titles) > AVOID_TITLES_MAX):
         raise Rejected(400, "INVALID_REQUEST")
     try:
-        essays.parse_request(input | options)
-    except essays.InvalidEssayRequest:
+        parse_request(input | options)
+    except InvalidEssayRequest:
         raise Rejected(400, "INVALID_REQUEST") from None
 
 
@@ -205,7 +236,7 @@ async def process(inbox, row):
     with inbox.store.transaction(write=False) as db:
         slot = operations.brew_slot(db, inbox, row)
     payload = json.loads(row["payload"])
-    prompt, titles = essays.parse_request(payload["input"] | payload["options"])
+    prompt, titles = parse_request(payload["input"] | payload["options"])
     job_id = row["job_id"]
     async with node_access.connect(slot, on_denied=inbox.catalog.business_denied) as client:
         if job_id:

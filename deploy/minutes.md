@@ -1,6 +1,6 @@
 # 会议纪要
 
-`meeting.minutes@1` 在[独立托管入口](identity.md)接收单个音频文件，复用[单文件转写](transcription.md)，随后将完整的 `transcript.md` 交给 Brew 生成会议摘要。摘要必需，字幕按需。无 Brew、未配置模型、旧节点缺少型号证据或未获外发许可时，设备仍可使用已授权的 `audio.transcribe@1`。两个操作各自授权，不相互继承，旧入口和旧任务继续独立工作。
+`meeting.minutes@1` 在[独立托管入口](identity.md)接收单个音频文件，复用[单文件转写](transcription.md)，随后将完整的 `transcript.md` 交给 Brew 生成会议摘要。摘要必需，字幕按需。无 Brew、未配置模型、旧节点缺少型号证据或未获外发许可时，设备仍可使用已授权的 `audio.transcribe@1`。两个操作各自授权，不相互继承。录音归档见[配置和验收](nas.md)。
 
 ## 服务端接入与授权
 

@@ -56,7 +56,7 @@ class InboxFiles:
                 pass
 
     async def receive(self, request, row, validate):
-        if row["ready"]:
+        if row["ready"] or row["archive_state"] == "retry":
             # 丢回执重放也要核对正文，不能用同号换内容。
             await self._copy(request, row, None, validate)
             return
@@ -82,7 +82,7 @@ class InboxFiles:
             if output is not None:
                 await run_in_threadpool(output.write, chunk)
         if size != row["size"] or digest.hexdigest() != row["sha256"]:
-            if row["ready"]:
+            if row["ready"] or row["archive_state"] == "retry":
                 raise Rejected(409, "REQUEST_CONFLICT")
             if size > row["size"]:
                 raise Rejected(413, "TOO_LARGE")

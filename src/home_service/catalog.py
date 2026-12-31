@@ -20,8 +20,6 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict
 
 from . import node_access, registry, voice_node
-from .beebox import BeeBoxClient
-from .brew import BrewClient
 from .identity import CredentialGuard, bearer, current_device, is_current_admin
 from .management import Identifier, management_page, read_form
 
@@ -81,14 +79,14 @@ class Slot:
                     return await voice_node.inspect_node(client, self.instance)
             except (TimeoutError, ValueError, KeyError, TypeError, httpx.HTTPError, httpx.InvalidURL, voice_node.Unverified):
                 return "failed"
-        client_type = BeeBoxClient if node == "beebox" else BrewClient
+        # 未绑定实例的旧预设只允许手动健康探测。
         try:
-            client = client_type(self.url, self.token, transport=httpx.AsyncHTTPTransport(trust_env=False))
-            try:
-                async with asyncio.timeout(15):
-                    health = await client.health()
-            finally:
-                await client.aclose()
+            async with httpx.AsyncClient(
+                transport=httpx.AsyncHTTPTransport(trust_env=False), trust_env=False,
+                follow_redirects=False, timeout=3, headers=node_access.headers("token", self.token),
+            ) as client, asyncio.timeout(15):
+                response = await client.get(self.url + "/v1/health")
+                health = response.json() if response.status_code == 200 else None
         except (TimeoutError, ValueError, httpx.HTTPError, httpx.InvalidURL):
             return "failed"
         if (not isinstance(health, dict) or health.get("online") is not True
@@ -267,8 +265,7 @@ class Catalog:
             db.execute("BEGIN")
             if current_device(db, principal.session_digest) != principal:
                 return None
-            from .operations import offers
-            return self.voice_offers(db, principal) + inbox.offers(db, principal) + offers(db, inbox, principal)
+            return inbox.available(db, principal)
 
     @staticmethod
     def voice_grant_epoch(voice, app, target):

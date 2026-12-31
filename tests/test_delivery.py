@@ -147,7 +147,7 @@ def ack(client, device, manifest, **changes):
     return client.post(f"/v1/deliveries/{body['delivery_id']}/ack", headers=device, json={**body, **changes})
 
 
-def test_atomic_ack_replay_and_legacy_isolation(client, device, identities, admin, manifest, start):
+def test_atomic_ack_replay_and_legacy_isolation(client, device, identities, admin, manifest):
     from concurrent.futures import ThreadPoolExecutor
 
     from .conftest import AUTH
@@ -161,9 +161,8 @@ def test_atomic_ack_replay_and_legacy_isolation(client, device, identities, admi
         assert response.status_code == 409 and response.json()["code"] == "DELIVERY_MISMATCH"
     stored = f"/recordings/{manifest['run_id']}/stored"
     assert client.post(stored, headers=device).status_code == 404
-    with start() as legacy:
-        assert legacy.post(stored, headers=AUTH).status_code == 404
-        assert ack(legacy, AUTH, manifest).status_code == 403
+    assert client.post(stored, headers=AUTH).status_code == 404
+    assert ack(client, AUTH, manifest).status_code == 401
     assert listed(client, device)[0]["status"] == "pending"
     with ThreadPoolExecutor(max_workers=4) as workers:
         receipts = list(workers.map(lambda _: ack(client, device, manifest).json(), range(4)))

@@ -19,12 +19,14 @@ from fastapi.routing import APIRoute
 from pydantic import BaseModel, Field, StrictBool, RootModel, model_validator
 from starlette.requests import ClientDisconnect
 
-from . import notify, operations, transcription
+from . import nas, notify, operations, transcription
 from .catalog import Grant, _version, invalid_change
 from .identity import CredentialGuard, bearer, current_device, is_current_admin
 from .inbox_files import InboxFiles, Rejected
 from .management import Identifier, read_form
+from .webdav import WebDAV
 
+RECORDINGS = ("audio.transcribe", "meeting.minutes")
 MAX_BYTES = 500 * 1024 * 1024
 DESTINATION = "home 本机收件箱"
 RETENTION = "until_manual_removal"
@@ -133,7 +135,8 @@ class InboxRoute(APIRoute):
             try:
                 return await handle(request)
             except Rejected as exc:
-                return JSONResponse({"code": exc.code, "retryable": False}, status_code=exc.status)
+                return JSONResponse({"code": exc.code, "retryable": isinstance(exc, nas.ArchiveUnavailable)},
+                                    status_code=exc.status)
             except ClientDisconnect:
                 return JSONResponse({"code": "DISCONNECTED", "retryable": False}, status_code=400)
             except (OSError, sqlite3.Error) as exc:
@@ -152,6 +155,16 @@ class Inbox:
         self.guard = CredentialGuard()
         self.notifications = notify.ManagedNotifications(self)
         with identities.transaction() as db:
+            self.archive_blocked = False
+            try:
+                self.webdav = WebDAV.load()
+                if self.webdav and not self.guard.independent_token(
+                        self.webdav.password.strip(), "HOME_WEBDAV_PASSWORD", db=db):
+                    raise ValueError
+            except ValueError:
+                self.webdav = None
+                self.archive_blocked = True
+                logging.getLogger(__name__).warning("WebDAV 配置无效，已暂停接收新录音")
             db.execute("""CREATE TABLE IF NOT EXISTS home_inbox_grants (
                 app TEXT NOT NULL, target TEXT NOT NULL, epoch INTEGER NOT NULL, PRIMARY KEY(app, target))""")
             db.execute("""CREATE TABLE IF NOT EXISTS home_inbox_audit (
@@ -170,10 +183,28 @@ class Inbox:
             operations.migrate(db)
             existing = {column["name"] for column in db.execute("PRAGMA table_info(home_inbox_plans)")}
             for column, definition in (("operation", "TEXT NOT NULL DEFAULT 'inbox.store'"),
-                                       ("payload", "TEXT"), ("format", "TEXT"), ("subtitles", "INTEGER NOT NULL DEFAULT 0")):
+                                       ("archive_state", "TEXT"), ("payload", "TEXT"),
+                                       ("format", "TEXT"), ("subtitles", "INTEGER NOT NULL DEFAULT 0")):
                 if column not in existing:
                     db.execute(f"ALTER TABLE home_inbox_plans ADD COLUMN {column} {definition}")
 
+            # 落盘后可能还未来得及标记 archiving。单进程启动时核验完整性，只清理残件。
+            for row in db.execute("""SELECT * FROM home_inbox_plans
+                    WHERE archive_state='writing' AND ready=0""").fetchall():
+                try:
+                    self.files.check(row)
+                except FileNotFoundError:
+                    pass
+                except Rejected as exc:
+                    if exc.code != "FILE_CHANGED":
+                        raise
+                    self.files.remove(row)
+                else:
+                    continue
+                db.execute("""UPDATE home_inbox_plans SET file_id=NULL, archive_state=NULL
+                            WHERE plan_id=?""", (row["plan_id"],))
+            db.execute("""UPDATE home_inbox_plans SET archive_state='retry'
+                        WHERE archive_state IN ('writing','archiving') AND ready=0""")
             db.execute("""CREATE INDEX IF NOT EXISTS inbox_expiry ON home_inbox_plans(expires)
                 WHERE run_id IS NULL""")
             db.execute("""CREATE INDEX IF NOT EXISTS inbox_uploads ON home_inbox_plans(size)
@@ -184,11 +215,12 @@ class Inbox:
         with self.store.transaction() as db:
             now = time.time()
             rows = db.execute("""SELECT * FROM home_inbox_plans WHERE run_id IS NULL
-                AND expires<=? AND file_id IS NOT NULL""", (now,)).fetchall()
+                AND expires<=? AND file_id IS NOT NULL
+                AND coalesce(archive_state,'') NOT IN ('writing','archiving')""", (now,)).fetchall()
             for row in rows:
                 self.files.remove(row)
                 db.execute("UPDATE home_inbox_plans SET file_id=NULL WHERE plan_id=?", (row["plan_id"],))
-            db.execute("DELETE FROM home_inbox_plans WHERE run_id IS NULL AND expires<=?", (now - 86400,))
+            db.execute("DELETE FROM home_inbox_plans WHERE run_id IS NULL AND file_id IS NULL AND expires<=?", (now - 86400,))
 
     def sweep(self):
         try:
@@ -235,24 +267,28 @@ class Inbox:
                                            allowed, offer, RETENTION, PLAN_SECONDS)
         return [offer]
 
+    def available(self, db, user):
+        offers = self.catalog.voice_offers(db, user) + self.offers(db, user) + operations.offers(db, self, user)
+        if self.archive_blocked:
+            return [op for op in offers if op["id"] not in RECORDINGS]
+        if dav := self.webdav:
+            for op in offers:
+                if op["id"] in RECORDINGS and op["state"] == "ready":
+                    op["data_use"].append({"material": "audio", "destination": "家庭 NAS（录音原件）"})
+                    op["offer_revision"] = _version(op, dav.url, dav.root, dav.user, dav.password)
+        return offers
+
     def authorize(self, db, user, target, revision=None, operation="inbox.store"):
         if current_device(db, user.session_digest) != user:
             raise Rejected(401, "UNAUTHORIZED")
-        if operation in operations.BUILTINS:
-            offers = [op for op in operations.offers(db, self, user) if op["id"] == operation]
-            if not offers:
-                raise Rejected(409, "OFFER_CHANGED")
-        elif operation == "audio.transcribe":
-            offers = self.catalog.voice_offers(db, user)
-            if offers and offers[0]["state"] != "ready":
-                raise Rejected(409, "OFFER_CHANGED")
-        else:
-            offers = self.offers(db, user)
-        if not offers or target not in offers[0]["delivery_targets"]:
-            raise Rejected()
-        if revision is not None and revision != offers[0]["offer_revision"]:
+        offer = next((op for op in self.available(db, user) if op["id"] == operation), None)
+        if (not offer and operation in operations.BUILTINS) or (offer and offer["state"] != "ready"):
             raise Rejected(409, "OFFER_CHANGED")
-        return offers[0]
+        if not offer or target not in offer["delivery_targets"]:
+            raise Rejected()
+        if revision is not None and revision != offer["offer_revision"]:
+            raise Rejected(409, "OFFER_CHANGED")
+        return offer
 
     def plan(self, user, form):
         with self.store.transaction() as db:
@@ -326,30 +362,45 @@ class Inbox:
             elif row["upload_id"] != request_id:
                 raise Rejected(409, "REQUEST_CONFLICT")
             if row["file_id"]:
+                if row["archive_state"] == "retry":
+                    db.execute("UPDATE home_inbox_plans SET archive_state='archiving' WHERE plan_id=?", (plan_id,))
+                    return row
                 if not row["ready"]:
                     raise Rejected(409, "UPLOAD_IN_PROGRESS")
                 return row
             self.files.ensure_capacity(db, row["size"])
-            return db.execute("""UPDATE home_inbox_plans SET upload_id=?, file_id=?
-                WHERE plan_id=? RETURNING *""", (request_id, uuid.uuid4().hex, plan_id)).fetchone()
+            state = "writing" if self.webdav and row["operation"] in RECORDINGS else None
+            return db.execute("""UPDATE home_inbox_plans SET upload_id=?, file_id=?, archive_state=?
+                WHERE plan_id=? RETURNING *""", (request_id, uuid.uuid4().hex, state, plan_id)).fetchone()
 
     def validate_stream(self, user, row):
         with self.store.transaction(write=False) as db:
             self.checked_plan(db, user, row["plan_id"], purpose="upload")
 
     def finish(self, user, row):
+        before = None
+        if row["archive_state"] in ("writing", "retry"):
+            with self.store.transaction() as db:
+                db.execute("UPDATE home_inbox_plans SET archive_state='archiving' WHERE file_id=?", (row["file_id"],))
+            before = nas.save(self.webdav, self.files, row, lambda: self.validate_stream(user, row))
         with self.store.transaction() as db:
             current = self.checked_plan(db, user, row["plan_id"], purpose="upload")
             if current["file_id"] != row["file_id"]:
                 raise Rejected(409, "REQUEST_CONFLICT")
-            db.execute("UPDATE home_inbox_plans SET ready=1 WHERE file_id=?", (row["file_id"],))
+            if before is not None:
+                self.files.recheck(row, before)
+            db.execute("""UPDATE home_inbox_plans SET ready=1, archive_state=?
+                WHERE file_id=?""", ("stored" if before else row["archive_state"], row["file_id"]))
             if not row["ready"]:
                 self.files.ensure_capacity(db)
             return JSONResponse({"file_id": row["file_id"]}, status_code=201)
 
     def abort(self, row):
         with self.store.transaction() as db:
-            if db.execute("""UPDATE home_inbox_plans SET file_id=NULL
+            if db.execute("""UPDATE home_inbox_plans SET archive_state='retry'
+                    WHERE file_id=? AND archive_state='archiving'""", (row["file_id"],)).rowcount:
+                return
+            if db.execute("""UPDATE home_inbox_plans SET file_id=NULL, archive_state=NULL
                 WHERE file_id=? AND ready=0""", (row["file_id"],)).rowcount:
                 self.files.remove(row)
 
@@ -372,8 +423,7 @@ class Inbox:
         with self.store.transaction(write=False) as db:
             if current_device(db, user.session_digest) != user:
                 raise Rejected(401, "UNAUTHORIZED")
-            if (not self.offers(db, user) and not operations.offers(db, self, user)
-                    and not any(op["state"] == "ready" for op in self.catalog.voice_offers(db, user))
+            if (not any(op["state"] == "ready" for op in self.available(db, user))
                     and not db.execute("""SELECT 1 FROM home_inbox_plans
                         WHERE device_id=? AND operation!='inbox.store' AND run_id IS NOT NULL""",
                                        (user.device_id,)).fetchone()):
@@ -472,7 +522,7 @@ class Inbox:
                 self.authorize(db, user, row["target"], row["offer_revision"], row["operation"])
             if not row["run_id"] and row["expires"] <= time.time():
                 return {"files": [{"status": "expired"}]}
-            if not row["file_id"]:
+            if not row["file_id"] or row["archive_state"] == "retry":
                 return {"files": []}
             item = {"file_id": row["file_id"]} if row["ready"] else {"status": "uploading"}
             return {"files": [item]}

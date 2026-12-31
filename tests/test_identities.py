@@ -8,7 +8,6 @@ import pytest
 
 from home_service.admin import main
 from home_service.identity import IdentityStore
-from home_service.store import Store
 
 from .conftest import AUTH, bearer
 
@@ -20,8 +19,8 @@ from .conftest import AUTH, bearer
 ])
 def test_legacy_key_cannot_use_managed_routes(client, method, path):
     response = client.request(method, "https://testserver" + path, headers=AUTH, json={"role": "admin"})
-    assert response.status_code == 403
-    assert response.json() == {"code": "FORBIDDEN", "retryable": False}
+    assert response.status_code == 401
+    assert response.json() == {"code": "UNAUTHORIZED", "retryable": False}
 
 
 def test_first_admin_is_local_only_and_survives_restart(settings, start):
@@ -35,7 +34,7 @@ def test_first_admin_is_local_only_and_survives_restart(settings, start):
         reply = client.get(path, headers=bearer(token))
         assert reply.status_code == 200
         assert reply.json() == {"home_id": identities.home_id, "role": "admin"}
-        assert client.get("/recordings", headers=bearer(token)).status_code == 401
+        assert client.get("/recordings", headers=bearer(token)).status_code == 404
         assert client.get("https://testserver/v1/identity", headers=bearer(token)).status_code == 403
     with start() as client:
         assert client.get(path, headers=bearer(token)).json() == reply.json()
@@ -47,7 +46,7 @@ def test_managed_transport_and_unambiguous_bearer(client, settings):
     assert client.get(path, headers=bearer(token)).status_code == 403
     both = list(AUTH.items()) + list(bearer(token).items())
     assert client.get("https://testserver" + path, headers=both).status_code == 401
-    assert client.get("/recordings", headers=both).status_code == 401
+    assert client.get("/recordings", headers=both).status_code == 404
 
 
 def test_only_local_terminal_can_initialize_or_replace_admin(client, settings, monkeypatch, capsys):
@@ -133,27 +132,6 @@ def test_admin_refuses_unrelated_databases(tmp_path, capsys, monkeypatch):
         main(["init", str(other)])
     assert not capsys.readouterr().out
     assert other.stat().st_size == 0
-
-
-def test_migration_preserves_legacy_tasks_and_file_without_device_access(settings, start):
-    old = Store(settings.db_path)
-    original = settings.originals_dir / "old" / "old.wav"
-    original.parent.mkdir()
-    original.write_bytes(b"original")
-    old.create("old", original.name, original)
-    old.set_step("old", "summarize", "done", transcript_md="legacy transcript")
-    old.close()
-
-    for boot in range(2):
-        with start() as client:
-            store = IdentityStore(settings.db_path)
-            if boot == 0:
-                session = store.approve_device(store.local_admin(), app="beer", targets=["work"])
-            assert client.get("/recordings/old/transcript", headers=AUTH).json()["markdown"] == "legacy transcript"
-            assert client.get("/recordings/old/audio", headers=AUTH).content == b"original"
-            assert client.get("https://testserver/v1/identity", headers=bearer(session)).status_code == 200
-            for path in ["/recordings", "/recordings/old", "/recordings/old/audio", "/links/requests/x", "/essays/x"]:
-                assert client.get(path, headers=bearer(session)).status_code == 401
 
 
 def test_expired_device_cannot_read_or_bind_even_with_a_cached_identity(client, settings, monkeypatch):

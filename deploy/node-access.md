@@ -1,6 +1,6 @@
 # home 到节点的业务访问
 
-下列选项只控制 home 向节点发出的请求。两个进程分开配置。Beer 的旧访问密钥、设备配对、收件、外发审批、模板授权、通知和交付权限都保持原边界。未验证免密来源和管理隔离时继续使用 Token。
+下列选项只控制 home 向节点发出的请求。旧访问密钥已停用。设备配对、收件、外发审批、模板授权、通知和交付权限都保持原边界。未验证免密来源和管理隔离时继续使用 Token。
 
 ## 每条连接单独选择
 
@@ -13,10 +13,10 @@
 | `trusted_network` | 仅按字面 IP 访问 RFC 1918 私网、100.64.0.0/10 或 IPv6 ULA，不配置业务令牌 | BeeBox 使用 `--access-mode trusted-network --trusted-source <单个来源IP>`，Brew 使用 `BREW_ACCESS_MODE=trusted_network` 和 `BREW_TRUSTED_IP` |
 
 - 三种显式模式均需 `*_BASE_URL` 和单独核实的 `*_INSTANCE_ID`。基址只写协议、字面 IP 和可选端口，显式 Token 也限上表的回环或私网范围。禁止重定向、系统代理、URL 凭据、查询参数、链路本地、通配和 IPv4 映射地址。采用 HTTPS 或已核实的加密专网，回环以外勿明文传输敏感材料。固定目的地址，禁用反代转发头和负载均衡。来源授权不加密请求。
-- 保留原环境且未设模式时，托管原生预设沿用 Token 和原审批摘要，旧只读预设仅能检查健康与预览。独立旧进程沿用原 `*_TOKEN` 和旧调用范围，历史 Token 可能拥有管理权，仅用于原先已批准的兼容部署。未显式切换的 Token 地址保留原主机名支持，必须独立保护 DNS。切勿把旧进程的配置直接拷贝给托管进程。
-- 显式模式从不借用 `*_TOKEN`。免密模式不带 Authorization，存在非空业务令牌即拒绝。Token 缺业务令牌、模式为空或未知、实例无效等情况，托管连接不可添加，旧进程显式配置错误则启动失败。认证被拒后不换身份重试。旧进程选显式模式时，每次业务请求前核对权限和实例。其原有 Brew 健康检查仍可能调用付费模型。
+- 保留原环境且未设模式时，托管原生预设沿用 Token 和原审批摘要，旧只读预设仅能检查健康与预览。历史 Token 可能拥有管理权，禁止用于托管业务派单。未显式切换的 Token 地址保留原主机名支持，必须独立保护 DNS。切勿把旧进程的配置直接拷贝给托管进程。
+- 显式模式从不借用 `*_TOKEN`。免密模式不带 Authorization，存在非空业务令牌即拒绝。Token 缺业务令牌、模式为空或未知、实例无效等情况，托管连接不可添加。认证被拒后不换身份重试。
 - 启用显式模式前先升级节点。BeeBox 和 Brew 的 `GET /v1/capabilities` 成功响应必须只含一个 `X-Node-Access-Mode` 响应头，值为节点实际启用的 `token`、`local` 或 `trusted_network`。即使本次请求带了有效业务令牌，也要核对节点模式。缺失、重复、合并值、大小写或模式不符均拒绝。未设置 `*_ACCESS_MODE` 的原生 Token 连接仅允许旧节点省略此头，若有则仍必须唯一且为 `token`。核对模式后仍需通过原权限、产品、实例和清单检查。排空连接同样适用。
-- 托管预设、排空预设和旧进程的显式业务令牌在首个请求前检查。除管理员和设备身份外，禁止复用本进程配置中的旧节点令牌、其他业务令牌、`HOME_ACCESS_KEY`、`HOME_WEBDAV_PASSWORD`、`HOME_NOTIFY_TOKEN` 以及停用后残留的 ASR、SMTP 或 OpenCode 凭据。进程间未共享的凭据无法自动比对，配置时须另行核实。
+- 托管预设和排空预设的显式业务令牌在首个请求前检查。除管理员和设备身份外，禁止复用本进程配置中的旧节点令牌、其他业务令牌、`HOME_ACCESS_KEY`、`HOME_WEBDAV_PASSWORD`、`HOME_NOTIFY_TOKEN` 以及停用后残留的 ASR、SMTP 或 OpenCode 凭据。进程间未共享的凭据无法自动比对，配置时须另行核实。
 - [BeeBox 的授权实现](https://github.com/HUA1255/beebox/blob/f1502ce/backend/app.py)对业务令牌访问 `GET /v1/models` 返回 403 和 `AUTH_ADMIN_REQUIRED`，对免密访问返回 401、`AUTH_REQUIRED` 和 `stage=auth`。两者均须再通过实例清单校验。公开的健康页不证明身份。[Brew 的中间件](https://github.com/HUA1255/brew/blob/a9f744f/brew/auth.py)对三种受限身份访问 `GET /v1/permissions` 均须返回 403、`AUTH_FORBIDDEN` 和 `stage=auth`。托管登记只再读清单，不调用 Brew 健康页。
 - 新模板仅使用 `node_access.connect(slot, on_denied=catalog.business_denied)`，沿用[原生登记](catalog.md)和[转写](transcription.md)的身份、声明、范围及提交前授权检查。客户端限制产品、目标地址、方法和路径，不决定应用授权。禁止用旧客户端或直接构造任意 URL 代替。只读排空槽不能上传、派单或重试。业务请求不执行取消、删除、Cookie 更新或模型管理。
 
@@ -30,13 +30,7 @@
 
 ## 核对节点副本
 
-`/stored` 只确认本地入库，旧记录的 DELETE 只确认 home 已删除记录。节点任务可能继续执行。显式模式不发删除请求。兼容部署保留原删除尝试，只有节点返回 204 才确认。旧进程在 SQLite 表 `home_node_cleanup` 按每次清理记录时间、产品、任务号、状态和策略，删除本地记录或重启后仍保留。仅在受信主机只读核对。
-
-录音和混合笔记在确认入库或删除本地记录时，同一事务登记所有关联节点的清理记录。提交后先移除 WebDAV 原件的本地暂存，再逐个尝试兼容删除。中断时其余编号仍可核对，重启不自动补发删除。
-
-Brew 临时摘要和读图任务收到编号后、首次轮询前就登记，确认时更新同一条记录。短文任务在成功、失败或运行中被删除时，同一事务登记清理记录。手动删除已结束的短文或七天到期清理时，只给缺少清理记录的旧编号补记 `unconfirmed`，保留已有状态，不再请求节点删除。
-
-BeeBox 查询旧任务返回 404，或 Brew 读图报告 `JOB_NOT_FOUND`、`FILE_NOT_FOUND` 时，在更换或清空原编号前登记 `unconfirmed`，不因此向原任务追加删除请求。
+旧版 SQLite 表 `home_node_cleanup` 保留清理记录。历史读取不确认入库、不删除原件或节点任务，也不补发清理请求。如原库存在该表，仅在受信主机以只读方式核对。
 
 ```sql
 SELECT recorded_at, node, job_id, status, policy

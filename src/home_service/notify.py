@@ -2,7 +2,7 @@
 
 POST {HOME_NOTIFY_URL}/notifications { subject, markdown, ref }，Bearer 是 HOME_NOTIFY_TOKEN。
 发信服务回 2xx（status 为 sent 或 pending）就算发出：pending 由它自己重试，home 不排队、不重试、不去重。
-连不上、超时、非 2xx 都抛 NotifyError，message 是中文说明，调用方记进 mail_error。
+连不上、超时、非 2xx 都抛 NotifyError，message 是中文说明，托管通知记为状态未知。
 没配 URL 或 token 时 configured 为假，调用方跳过发通知。
 """
 
@@ -14,25 +14,11 @@ import re
 import sqlite3
 import time
 import uuid
-from datetime import datetime, timedelta, timezone
 
 import httpx
 from fastapi.concurrency import run_in_threadpool
 
 TIMEOUT_SECONDS = 30.0
-BEIJING = timezone(timedelta(hours=8))
-WEEKDAYS = "一二三四五六日"
-
-
-def beijing_time(moment: datetime) -> str:
-    """「2026 年 11 月 28 日（周六）14:32」，跟发信服务的写法一致。"""
-    t = moment.astimezone(BEIJING)
-    return f"{t.year} 年 {t.month} 月 {t.day} 日（周{WEEKDAYS[t.weekday()]}）{t:%H:%M}"
-
-
-def info_list(rows: list[tuple[str, str | None]]) -> str:
-    """Markdown 开头的「- 键：值」信息列表，发信服务把它排成信息小表；值为空的项不写。"""
-    return "\n".join(f"- {key}：{value}" for key, value in rows if value)
 
 
 class NotifyError(Exception):
