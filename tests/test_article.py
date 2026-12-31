@@ -8,13 +8,12 @@ from pathlib import Path
 import httpx
 import pytest
 
-from .conftest import bearer
+from .conftest import bearer, business, revoke, stopped
 from .fake_brew import WECHAT_URL, wechat_article
 from .test_catalog import CATALOG, admin, beer, change, identities, managed
 from .test_inbox import confirm, submit
 from .test_managed_transcription import until
 
-OPS = "/admin/v1/operations"
 NAME = "article.save"
 VISION = "X-Brew-Vision-Model"
 SITES = ["wechat", "x", "xiaohongshu"]
@@ -126,13 +125,7 @@ def approve(client, admin, beer, *, vision=False):
     change(client, admin, "test", 1, node="brew")
     caps = ["link.resolve", "content.collect"] + (["image.read"] if vision else [])
     change(client, admin, "approve", 2, node="brew", capabilities=caps)
-    assert not client.get(CATALOG, headers=beer).json()["operations"]
-    view = client.get(OPS, headers=bearer(admin)).json()
-    [offer] = view["operations"]
-    body = dict(revision=view["revision"], operation=NAME, app="beer", target="work",
-                offer_digest=offer["offer_digest"])
-    assert client.post(OPS + "/grant", headers=bearer(admin), json=body).status_code == 200
-    [op] = client.get(CATALOG, headers=beer).json()["operations"]
+    op = next(op for op in business(client, beer) if op["id"] == NAME)
     assert op["id"] == NAME and op["required_outputs"] == ["article.md"]
     return dict(operation=NAME, major=1, offer_revision=op["offer_revision"],
                 delivery_target="work", input={"kind": "link.url", "url": WECHAT_URL}, options={})
@@ -297,7 +290,7 @@ def test_only_selected_verified_vision_is_disclosed_and_partial_output_survives(
 def test_no_model_header_never_dispatches_vision(node, admin, beer):
     with managed() as client:
         intent = approve(client, admin, beer, vision=True)
-        [offer] = client.get(CATALOG, headers=beer).json()["operations"]
+        [offer] = business(client, beer)
         assert not offer["options"]
         intent["options"] = {"read_images": True}
         assert client.post("/v1/plans", headers=beer, json=intent).status_code == 400
@@ -390,7 +383,8 @@ def test_destination_change_invalidates_approval_and_blocks_replay(error, node, 
         run = read_images(client, admin, beer)
         waiting = finish(client, beer, run, "waiting")
         assert waiting["reason"] == "approval_required" and not waiting["retryable"]
-        assert not client.get(CATALOG, headers=beer).json()["operations"]
+        [op] = business(client, beer)
+        assert not op["options"] and len(op["data_use"]) == 1
         assert node.vision_headers == ["approved/model"]
 
 
@@ -410,18 +404,17 @@ def test_selected_read_without_photos_is_skipped(node, admin, beer):
         assert list(files) == ["article.md"] and not result["missing"] and not node.vision_headers
 
 
-def test_authorization_revoked_after_collect_blocks_new_vision_dispatch(node, admin, beer):
+def test_device_revoked_after_collect_blocks_new_vision_dispatch(node, admin, beer):
     illustrated(node)
     node.headers[VISION] = "approved/model"
     node.job.update(status="running")
     with managed() as client:
         run = read_images(client, admin, beer)
         until(client, beer, run, lambda r: r["step"] == "collect" and r["status"] == "running")
-        form = dict(revision=1, operation=NAME, app="beer", target="work")
-        assert client.post(OPS + "/revoke", headers=bearer(admin), json=form).status_code == 200
+        revoke(client, admin, beer)
     node.job.update(status="succeeded")
     with managed() as client:
-        waiting = finish(client, beer, run, "waiting")
+        waiting = stopped(client, admin, run)
         assert waiting["step"] == "read_images" and waiting["reason"] == "approval_required"
         assert not node.vision_headers
         assert [path for path, _ in node.calls].count("/v1/jobs") == 1
@@ -555,11 +548,11 @@ def test_site_restrictions_do_not_invalidate_business_access(node, admin, beer, 
         run = start(client, beer, intent)
         if code in ("AUTH_FORBIDDEN", "OTHER"):
             assert finish(client, beer, run, "waiting")["reason"] == "approval_required"
-            assert not client.get(CATALOG, headers=beer).json()["operations"]
+            assert not business(client, beer)
         else:
             failure = finish(client, beer, run, "failed")
             assert failure["reason"] == "site_restricted" and not failure["retryable"]
-            assert client.get(CATALOG, headers=beer).json()["operations"]
+            assert business(client, beer)
         assert len(node.calls) == 1
 
 
@@ -578,7 +571,7 @@ def test_vision_readiness_drop_preserves_only_plain_article_access(node, admin, 
         else:
             _, files = finish(client, beer, run)
             assert files["image-0002.png"] == PNG and "ocr.txt" not in files
-        [op] = client.get(CATALOG, headers=beer).json()["operations"]
+        [op] = business(client, beer)
         assert not op["options"] and not op["optional_outputs"] and len(op["data_use"]) == 1
         assert op["offer_revision"] != intent["offer_revision"]
         reduced = dict(intent, offer_revision=op["offer_revision"], options={})
@@ -692,7 +685,7 @@ def test_storage_pause_after_explicit_vision_rejection_never_resubmits(node, adm
         assert len(node.vision_headers) == 1
 
 
-def test_not_ready_plus_model_change_does_not_reuse_old_grant(node, admin, beer):
+def test_not_ready_plus_model_change_stops_accepted_run(node, admin, beer):
     node.headers[VISION] = "approved/model"
     with managed() as client:
         intent = approve(client, admin, beer, vision=True)
@@ -700,7 +693,8 @@ def test_not_ready_plus_model_change_does_not_reuse_old_grant(node, admin, beer)
         node.headers[VISION] = "different/model"
         run = start(client, beer, intent)
         assert finish(client, beer, run, "waiting")["reason"] == "approval_required"
-        assert not client.get(CATALOG, headers=beer).json()["operations"] and not node.calls
+        [op] = business(client, beer)
+        assert not op["options"] and not node.calls
 
 
 def test_ambiguous_vision_rejection_never_falls_back_or_replays(node, admin, beer):

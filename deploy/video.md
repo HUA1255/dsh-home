@@ -2,11 +2,11 @@
 
 `video.transcribe@1` 接受一条 B 站、YouTube 或知乎视频链接，只依赖 BeeBox，不需要 Brew。X 和小红书的视频仍由[链接整理](mixed.md)处理。
 
-## 授权
+## 启用
 
 1. 按[连接管理](catalog.md)核准 BeeBox 的 `speech.transcribe`。节点的 `accepts` 须含 `media.link`，`platforms` 须含上述站点中的至少一个。
-2. 按[操作授权](minutes.md#服务端接入与授权)核对 `video.transcribe` 的站点和目的地，为应用和目标单独授权。它不继承录音转写或链接整理的授权。
-3. 节点清单的 `link_readiness` 只影响当前能否提交，不改变 `offer_digest` 和 `offer_revision`，就绪状态波动不需要重新授权。
+2. 节点和能力批准后，已配对设备的目录里会出现 `video.transcribe`，列出站点和目的地，不需要单独授权。
+3. 节点清单的 `link_readiness` 只影响当前能否提交，不改变 `offer_digest` 和 `offer_revision`，就绪状态波动不影响使用。
 
 ## 设备调用
 
@@ -31,4 +31,4 @@
 
 ## 验证和回退
 
-运行 `uv run --frozen --offline pytest -q tests/test_video.py`。部署后用获准的长链和短链按上述顺序验收。回退前撤销本操作授权并核对在途运行。新增表 `home_jobs` 须保留，旧版不会续查其中的任务。
+运行 `uv run --frozen --offline pytest -q tests/test_video.py`。部署后用获准的长链和短链按上述顺序验收。回退前核对在途运行。新增表 `home_jobs` 须保留，旧版不会续查其中的任务。

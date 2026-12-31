@@ -8,12 +8,12 @@ import pytest
 
 from home_service import inbox as inbox_module
 
-from .conftest import bearer
+from .conftest import bearer, business
 from .test_catalog import CATALOG, admin, approve_voice, beer, change, identities, managed
 from .test_inbox import confirm, lookup, submit
 from .test_managed_transcription import intent, until, voice
 from .test_minutes import MODEL, brew
-from .test_video import contents, grant, offered
+from .test_video import contents, offered
 
 NAME = "text.summarize"
 BUNDLE = {"materials": [{"kind": "transcript", "content": "合成文字稿"}, {"kind": "ocr", "content": "图中文字"}],
@@ -60,7 +60,6 @@ def setup(client, admin):
     change(client, admin, "add", 0, node="brew")
     change(client, admin, "test", 1, node="brew")
     change(client, admin, "approve", 2, node="brew", capabilities=[NAME])
-    grant(client, admin, NAME)
 
 
 def plan_for(client, beer, data, **options):
@@ -138,7 +137,7 @@ def test_changed_model_stops_and_requires_review(writer, admin, beer):
     with managed() as client:
         run = start(client, admin, beer)
         assert until(client, beer, run, lambda r: r["status"] == "waiting")["reason"] == "approval_required"
-        assert NAME not in {op["id"] for op in client.get(CATALOG, headers=beer).json()["operations"]}
+        assert NAME not in {op["id"] for op in business(client, beer)}
 
 
 @pytest.mark.parametrize("kind", ["type", "answer"])
@@ -156,7 +155,7 @@ def test_recording_formats_match_node(voice, admin, beer, fmt, code):
         approve_voice(client, admin)
         form = intent(client, beer)
         form["input"]["format"] = fmt
-        formats = client.get(CATALOG, headers=beer).json()["operations"][0]["input"]["formats"]
+        formats = business(client, beer)[0]["input"]["formats"]
         assert (fmt in formats) == (code is None)
         response = client.post("/v1/plans", headers=beer, json=form)
         assert response.status_code == (400 if code else 200) and response.json().get("code") == code
@@ -167,7 +166,7 @@ def test_size_limit_comes_from_node_and_deployment(voice, admin, beer, monkeypat
     monkeypatch.setenv("HOME_MAX_RECORDING_BYTES", str(2 * 1024**3))
     with managed() as client:
         approve_voice(client, admin)
-        assert client.get(CATALOG, headers=beer).json()["operations"][0]["input"]["max_bytes"] == 2 * 1024**3
+        assert business(client, beer)[0]["input"]["max_bytes"] == 2 * 1024**3
         monkeypatch.setattr(client.app.state.inbox.files, "ensure_capacity", lambda *args: None)
         form = intent(client, beer)
         form["input"]["bytes"] = 1024**3

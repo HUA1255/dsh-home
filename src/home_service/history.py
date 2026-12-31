@@ -1,4 +1,4 @@
-"""仅指定安装可读取旧录音表。既不推断归属，也不迁移旧任务。"""
+"""已配对设备可读取旧录音表。既不推断归属，也不迁移旧任务。"""
 
 import os
 import re
@@ -15,9 +15,7 @@ from .webdav import WebDAV
 
 
 @contextmanager
-def authorized(store, owner, principal):
-    if not owner or principal.device_id != owner:
-        raise Rejected()
+def authorized(store, principal):
     with store.transaction(write=False) as db:
         db.execute("PRAGMA query_only=ON")
         if current_device(db, principal.session_digest) != principal:
@@ -81,7 +79,6 @@ def lookup(db, record_id):
 
 
 def mount_history(device, inbox):
-    owner = os.getenv("HOME_HISTORY_DEVICE_ID")
     local = os.getenv("HOME_ORIGINALS_DIR")
     try:
         dav = WebDAV.load()
@@ -92,7 +89,7 @@ def mount_history(device, inbox):
 
     @router.get("/history")
     def listing(request: Request, offset: int = 0, limit: int = 50):
-        with authorized(inbox.store, owner, request.state.principal) as db:
+        with authorized(inbox.store, request.state.principal) as db:
             if not 0 <= offset <= 2**31 - 1 or not 1 <= limit <= 100:
                 raise Rejected(400, "INVALID_REQUEST")
             batch = rows(db, offset=offset, limit=limit + 1)
@@ -101,7 +98,7 @@ def mount_history(device, inbox):
 
     @router.get("/history/{record_id}")
     def detail(request: Request, record_id: str):
-        with authorized(inbox.store, owner, request.state.principal) as db:
+        with authorized(inbox.store, request.state.principal) as db:
             row = lookup(db, record_id)
             text = row["note_text"]
             if row["quote"]:
@@ -116,10 +113,10 @@ def mount_history(device, inbox):
         requested = request.headers.get("range")
 
         def recheck():
-            with authorized(inbox.store, owner, principal):
+            with authorized(inbox.store, principal):
                 pass
 
-        with authorized(inbox.store, owner, principal) as db:
+        with authorized(inbox.store, principal) as db:
             row = lookup(db, record_id)
             if not item(row)["has_audio"]:
                 raise Rejected(404, "NOT_FOUND")

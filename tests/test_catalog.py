@@ -9,7 +9,7 @@ from fastapi.testclient import TestClient
 
 from home_service.identity import IdentityStore, create_managed_app
 
-from .conftest import AUTH, bearer
+from .conftest import AUTH, bearer, business, revoke
 
 CATALOG = "/v1/capabilities"
 ADMIN = "/admin/v1/connections"
@@ -45,8 +45,10 @@ def test_empty_catalog_is_private_to_authenticated_device(identities, admin, bee
     with managed() as client:
         response = client.get(CATALOG, headers=beer)
         assert response.status_code == 200
-        assert response.json() == {"document": "app.catalog", "protocol": 1, "home_id": identities.home_id,
-                                   "refresh_after_seconds": 30, "operations": []}
+        body = response.json()
+        assert [op["id"] for op in body.pop("operations")] == ["inbox.store"]
+        assert body == {"document": "app.catalog", "protocol": 1, "home_id": identities.home_id,
+                                   "refresh_after_seconds": 30}
         tag = response.headers["etag"]
         for match in [tag, f'"different", W/{tag}', "*"]:
             cached = client.get(CATALOG, headers={**beer, "If-None-Match": match})
@@ -87,7 +89,7 @@ def test_registration_accepts_only_configured_slots_from_admin(monkeypatch, admi
         assert (added["revision"], added["state"], added["health"]) == (1, "pending", "unknown")
         change(client, admin, "add", 0, status=409)
         change(client, admin, "approve", 1, status=409)
-        assert client.get(CATALOG, headers=beer).json()["operations"] == []
+        assert business(client, beer) == []
     with managed() as client:
         assert client.get(ADMIN, headers=bearer(admin)).json()["connections"][0] == added
 
@@ -141,48 +143,41 @@ def test_testing_never_approves_or_resumes_a_connection(node, nodes, admin, beer
         assert calls == [("/v1/health", f"Bearer test-{node.upper()}")] * 2
         change(client, admin, "approve", 2, node=node, status=409)
         assert change(client, admin, "approve", 3, node=node)["state"] == "approved"
-        assert client.get(CATALOG, headers=beer).json()["operations"] == []
+        assert all(op["state"] == "unavailable" for op in business(client, beer))
         assert change(client, admin, "pause", 4, node=node)["state"] == "paused"
         assert change(client, admin, "test", 5, node=node, **consent)["state"] == "paused"
         assert len(calls) == 3
 
 
-def test_grant_is_scoped_to_app_and_device_targets_and_revocable(nodes, identities, admin, beer):
-    other = bearer(identities.approve_device(admin, app="other", targets=["work"]))
-    archive = bearer(identities.approve_device(admin, app="beer", targets=["archive"]))
-    grant = {"app": "beer", "target": "work"}
+def test_pairing_opens_all_operations_for_its_targets_until_revoked(nodes, identities, admin, beer):
+    other = bearer(identities.approve_device(admin, app="other", targets=["archive"]))
+    empty = bearer(identities.approve_device(admin, app="beer", targets=[]))
     with managed() as client:
         change(client, admin, "add", 0)
         change(client, admin, "test", 1)
-        change(client, admin, "grant", 2, status=409, **grant)
+        assert business(client, beer) == []
         change(client, admin, "approve", 2)
-        change(client, admin, "grant", 3, status=400, app="beer", target="*")
-        empty = client.get(CATALOG, headers=beer)
-        assert change(client, admin, "grant", 3, **grant)["grants"] == [grant]
-        visible = client.get(CATALOG, headers={**beer, "If-None-Match": empty.headers["etag"]})
-        assert visible.status_code == 200
-        [op] = visible.json()["operations"]
+        visible = client.get(CATALOG, headers=beer)
+        [op] = business(client, beer)
         assert op == {"id": "audio.transcribe", "title": "录音转写", "major": 1,
                       "offer_revision": op["offer_revision"], "state": "unavailable", "reason": "template_pending"}
         assert op["offer_revision"] and "127.0.0.1" not in visible.text and "test-BEEBOX" not in visible.text
         tag = {"If-None-Match": visible.headers["etag"]}
-        for denied in [other, archive]:
-            response = client.get(CATALOG + "?app=beer&target=work", headers={**denied, **tag})
-            assert response.status_code == 200 and response.json()["operations"] == []
-        change(client, admin, "grant", 4, app="beer", target="archive")
-        assert client.get(CATALOG, headers={**beer, **tag}).status_code == 304
-        assert client.get(CATALOG, headers=archive).json()["operations"]
-        change(client, admin, "pause", 5)
-        paused = client.get(CATALOG, headers={**beer, **tag})
-        [unavailable] = paused.json()["operations"]
-        assert unavailable["reason"] == "paused" and unavailable["offer_revision"] != op["offer_revision"]
-        assert client.post("/v1/runs", headers=beer).status_code == 404
-        change(client, admin, "approve", 6)
-        resumed = client.get(CATALOG, headers={**beer, **tag})
-        assert resumed.status_code == 200 and resumed.json()["operations"][0]["reason"] == "template_pending"
-        change(client, admin, "revoke", 7, **grant)
-        assert client.get(CATALOG, headers=beer).json()["operations"] == []
-        assert client.get(CATALOG, headers=archive).json()["operations"]
+        isolated = client.get(CATALOG + "?app=beer&target=work", headers={**other, **tag})
+        assert isolated.status_code == 200
+        [inbox] = [op for op in isolated.json()["operations"] if op["id"] == "inbox.store"]
+        assert inbox["delivery_targets"] == ["archive"]
+        assert client.get(CATALOG, headers=empty).json()["operations"] == []
+        change(client, admin, "pause", 3)
+        [paused] = business(client, beer)
+        assert paused["reason"] == "paused" and paused["offer_revision"] != op["offer_revision"]
+        change(client, admin, "approve", 4)
+        assert business(client, beer)[0]["reason"] == "template_pending"
+        for path in ("/admin/v1/operations/grant", "/admin/v1/inbox/grant", ADMIN + "/beebox/grant"):
+            assert client.post(path, headers=bearer(admin), json={"revision": 5}).status_code in (404, 409)
+        revoke(client, admin, beer)
+        assert client.get(CATALOG, headers=beer).status_code == 401
+        assert business(client, other)
     assert len(nodes[1]) == 1
 
 
@@ -190,7 +185,7 @@ def approve_voice(client, admin):
     change(client, admin, "add", 0)
     change(client, admin, "test", 1)
     change(client, admin, "approve", 2)
-    return change(client, admin, "grant", 3, app="beer", target="work")
+    return change(client, admin, "test", 3)
 
 
 def test_health_expires_without_silent_reapproval_or_traffic(nodes, admin, beer, monkeypatch):
@@ -204,7 +199,7 @@ def test_health_expires_without_silent_reapproval_or_traffic(nodes, admin, beer,
         monkeypatch.setattr(time, "time", lambda: approved["tested_at"] + 95)
         response = client.get(CATALOG, headers={**beer, "If-None-Match": tag})
         assert response.status_code == 200 and response.json()["operations"][0]["reason"] == "node_unavailable"
-        assert len(nodes[1]) == 2
+        assert len(nodes[1]) == 3
         paused = change(client, admin, "pause", 5)
         assert paused["health"] == "stale"
         change(client, admin, "approve", 6, status=409)
@@ -213,28 +208,27 @@ def test_health_expires_without_silent_reapproval_or_traffic(nodes, admin, beer,
         change(client, admin, "approve", 7, status=409)
 
 
-def test_replacing_secret_invalidates_all_grants_and_old_process(nodes, admin, beer, monkeypatch):
+def test_replacing_secret_invalidates_approval_and_old_process(nodes, admin, beer, monkeypatch):
     with managed() as old:
         approve_voice(old, admin)
         tag = old.get(CATALOG, headers=beer).headers["etag"]
         monkeypatch.setenv("HOME_BEEBOX_TOKEN", "new-secret")
         with managed() as client:
             voice = client.get(ADMIN, headers=bearer(admin)).json()["connections"][0]
-            assert voice["state"] == "available" and voice["grants"] == []
+            assert voice["state"] == "available"
             refreshed = client.get(CATALOG, headers={**beer, "If-None-Match": tag})
-            assert refreshed.status_code == 200 and refreshed.json()["operations"] == []
+            assert refreshed.status_code == 200 and business(client, beer) == []
             change(client, admin, "add", voice["revision"])
             change(old, admin, "test", voice["revision"] + 1, status=409)
-            assert len(nodes[1]) == 1
+            assert len(nodes[1]) == 2
 
 
-def test_pause_does_not_grant_historical_access(nodes, admin, beer):
+def test_old_recording_routes_stay_closed(nodes, admin, beer):
     with managed() as client:
         approve_voice(client, admin)
         change(client, admin, "pause", 4)
         for headers in [AUTH, beer]:
             assert client.get("/recordings/old", headers=headers).status_code == 404
-        assert client.get("/v1/history", headers=beer).status_code == 403
 
 
 def test_admin_page_is_https_only_and_has_no_embedded_data(nodes, admin):
@@ -266,15 +260,6 @@ def test_concurrent_writes_publish_exactly_one_revision(nodes, admin):
         [winner] = [r.json() for r in replies if r.status_code == 200]
         assert winner["revision"] == 5
         assert client.get(ADMIN, headers=bearer(admin)).json()["connections"][0] == winner
-
-
-def test_admin_cannot_use_a_credential_as_a_visible_grant_identifier(nodes, admin):
-    with managed() as client:
-        approve_voice(client, admin)
-        for value in ("test-BEEBOX", "test-BREW", admin, "x-" + admin, "test-BREW-extra"):
-            rejected = change(client, admin, "grant", 4, app="beer", target=value, status=400)
-            assert value not in str(rejected)
-            assert value not in client.get(ADMIN, headers=bearer(admin)).text
 
 
 def test_admin_post_requires_bounded_strict_json(nodes, admin):
@@ -373,9 +358,6 @@ def test_upgrade_keeps_old_credentials_working_but_out_of_public_fields(nodes, a
             result = client.post(decision_path(applicant), headers=headers,
                                  json=approval(applicant) | {"targets": [embedded]})
             assert result.status_code == 400
-            for app, target in [(embedded, "work"), ("beer", embedded)]:
-                denied = change(client, admin, "grant", 4, app=app, target=target, status=400)
-                assert value not in str(denied)
             for url in (LIST, ADMIN):
                 assert value not in client.get(url, headers=headers).text
 
@@ -388,30 +370,25 @@ def test_upgrade_keeps_old_credentials_working_but_out_of_public_fields(nodes, a
         assert client.get(CATALOG, headers=bearer(claimed["session"])).status_code == 200
 
 
-def test_admin_audit_records_only_committed_changes_and_redacts_grant_fields(nodes, admin, identities):
+def test_admin_audit_records_only_committed_changes_and_redacts_secrets(nodes, admin, identities):
     with managed() as client:
         change(client, admin, "add", 0)
         change(client, admin, "test", 1)
         change(client, admin, "approve", 2)
-        grant = {"app": "private-app", "target": "private-target"}
-        change(client, admin, "grant", 3, **grant)
-        change(client, admin, "pause", 3, status=409)
-        change(client, admin, "pause", 4)
-        change(client, admin, "revoke", 5, **grant)
+        change(client, admin, "pause", 2, status=409)
+        change(client, admin, "pause", 3)
         nodes[0]["ready"] = False
-        change(client, admin, "test", 6)
+        change(client, admin, "test", 4)
 
     with identities.transaction(write=False) as db:
         events = [dict(r) for r in db.execute(
             "SELECT * FROM home_connection_audit WHERE actor='admin' ORDER BY event_id")]
     assert [(e["node"], e["action"], e["before_revision"], e["after_revision"], e["result"]) for e in events] == [
         ("beebox", "add", 0, 1, "pending"), ("beebox", "test", 1, 2, "healthy"),
-        ("beebox", "approve", 2, 3, "approved"), ("beebox", "grant", 3, 4, "granted"),
-        ("beebox", "pause", 4, 5, "paused"), ("beebox", "revoke", 5, 6, "revoked"),
-        ("beebox", "test", 6, 7, "failed")]
-    assert events[3]["grant_digest"] and events[3]["grant_digest"] == events[5]["grant_digest"]
+        ("beebox", "approve", 2, 3, "approved"), ("beebox", "pause", 3, 4, "paused"),
+        ("beebox", "test", 4, 5, "failed")]
     assert all(e["occurred_at"] > 0 for e in events)
-    for private in (admin, *grant.values(), "test-BEEBOX", "127.0.0.1", "http://", "snapshot"):
+    for private in (admin, "test-BEEBOX", "127.0.0.1", "http://", "snapshot"):
         assert private not in str(events)
 
 

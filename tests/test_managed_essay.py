@@ -6,11 +6,11 @@ import json
 import httpx
 import pytest
 
-from .conftest import bearer
+from .conftest import bearer, business, revoke, stopped
 from .test_catalog import CATALOG, admin, beer, change, identities, managed
 from .test_inbox import confirm, submit
 from .test_managed_transcription import until, voice
-from .test_minutes import MODEL, OPS, brew
+from .test_minutes import MODEL, brew
 
 NAME = "research.essay"
 SEARCH = "X-Brew-Search-Provider"
@@ -33,12 +33,8 @@ def setup(client, admin):
     change(client, admin, "approve", 2, node="brew", capabilities=[NAME])
 
 
-def grant(client, admin, beer):
-    view = client.get(OPS, headers=bearer(admin)).json()
-    [op] = view["operations"]
-    body = dict(operation=NAME, revision=view["revision"], app="beer", target="work", offer_digest=op["offer_digest"])
-    assert client.post(OPS + "/grant", headers=bearer(admin), json=body).status_code == 200
-    [offer] = client.get(CATALOG, headers=beer).json()["operations"]
+def intent_for(client, beer):
+    offer = next(op for op in business(client, beer) if op["id"] == NAME)
     return dict(operation=NAME, major=1, offer_revision=offer["offer_revision"], delivery_target="work",
                 input={"prompt": "野花"}, options={"avoid_titles": ["旧标题"]})
 
@@ -46,8 +42,7 @@ def grant(client, admin, beer):
 def test_search_model_and_public_sites_are_disclosed_before_dispatch(node, admin, beer):
     with managed() as client:
         setup(client, admin)
-        assert client.get(CATALOG, headers=beer).json()["operations"] == []
-        intent = grant(client, admin, beer)
+        intent = intent_for(client, beer)
         plan = client.post("/v1/plans", headers=beer, json=intent).json()
         assert plan["outputs"] == ["essay.md", "references.json"]
         assert plan["disclosures"] == [
@@ -63,7 +58,7 @@ def test_search_model_and_public_sites_are_disclosed_before_dispatch(node, admin
 def test_invalid_essay_rejected_before_confirmation(node, admin, beer, field, invalid):
     with managed() as client:
         setup(client, admin)
-        intent = grant(client, admin, beer)
+        intent = intent_for(client, beer)
         intent[field] = invalid
         assert client.post("/v1/plans", headers=beer, json=intent).status_code == 400
 
@@ -77,7 +72,7 @@ def test_search_or_model_missing_no_offer(node, admin, beer, missing):
         node["headers"].pop(missing)
     with managed() as client:
         setup(client, admin)
-        assert not client.get(OPS, headers=bearer(admin)).json()["operations"]
+        assert not business(client, beer)
         assert not node["writes"]
 
 
@@ -134,7 +129,7 @@ def writer(node, monkeypatch):
 
 def start(client, admin, beer):
     setup(client, admin)
-    intent = grant(client, admin, beer)
+    intent = intent_for(client, beer)
     plan = client.post("/v1/plans", headers=beer, json=intent).json()
     assert confirm(client, beer, plan).status_code == 200
     body = dict(intent, plan_id=plan["plan_id"], request_id="one")
@@ -179,7 +174,7 @@ def test_uncertain_dispatch_never_resubmits_and_destination_denial_invalidates(w
             assert state["reason"] == "submission_unknown"
         else:
             assert state["reason"] == "approval_required"
-            assert not client.get(CATALOG, headers=beer).json()["operations"]
+            assert not business(client, beer)
         assert client.post(run["status_url"] + "/retry", headers=beer, json={"attempt": 1}).status_code != 202
         assert len(writer["writes"]) == 1
 
@@ -265,28 +260,26 @@ def modify(client, admin, revision, action):
     preview = client.post(TEMPLATES + "/preview", headers=bearer(admin), json=request)
     assert preview.status_code == 200
     data = preview.json()
-    assert data["impact"]["grants"] == 1
     assert client.post(TEMPLATES + "/apply", headers=bearer(admin), json=request).status_code != 200
     body = dict(request, preview_digest=data["preview_digest"])
     assert client.post(TEMPLATES + "/apply", headers=bearer(admin), json=body).status_code == 200
     assert client.post(TEMPLATES + "/apply", headers=bearer(admin), json=body).status_code == 409
 
 
-def test_template_retirement_and_rollback_require_new_grant_and_keep_known_job(writer, admin, beer):
+def test_template_retirement_and_rollback_keep_known_job(writer, admin, beer):
     writer["status"] = "running"
     with managed() as client:
         run = start(client, admin, beer)
         until(client, beer, run, lambda _: writer["reads"])
         assert client.get(TEMPLATES, headers=beer).status_code == 403
         modify(client, admin, 0, "withdraw")
-        assert not client.get(OPS, headers=bearer(admin)).json()["operations"]
+        assert not business(client, beer)
     writer["status"] = "succeeded"
     with managed() as client:
         until(client, beer, run, lambda x: x["status"] == "succeeded")
         assert client.get(run["status_url"] + "/result", headers=beer).status_code == 200
         modify(client, admin, 1, "rollback")
-        assert not client.get(CATALOG, headers=beer).json()["operations"]
-        grant(client, admin, beer)
+        assert business(client, beer)
         view = client.get(TEMPLATES, headers=bearer(admin)).json()
         assert [event["action"] for event in view["audit"]] == ["withdraw", "rollback"]
         assert "野花" not in str(view) and "旧标题" not in str(view)
@@ -312,12 +305,11 @@ def test_legacy_history_not_resubmitted_and_new_publication_rejects_old_plan(wri
         old.execute("INSERT INTO essays VALUES ('first', 'succeeded', ?)", (json.dumps(writer["essay"]),))
         with managed() as client:
             setup(client, admin)
-            intent = grant(client, admin, beer)
+            intent = intent_for(client, beer)
             plan = client.post("/v1/plans", headers=beer, json=intent).json()
             modify(client, admin, 0, "withdraw")
             modify(client, admin, 1, "publish")
-            assert not client.get(CATALOG, headers=beer).json()["operations"]
-            fresh = grant(client, admin, beer)
+            fresh = intent_for(client, beer)
             assert fresh["offer_revision"] != intent["offer_revision"]
             assert confirm(client, beer, plan).status_code == 409
             assert not client.get("/v1/deliveries", headers=beer).json()["deliveries"]
@@ -335,9 +327,9 @@ def test_unsupported_template_and_stale_impact_never_apply(node, admin, beer):
             assert client.post(preview, headers=bearer(admin), json=invalid).status_code in (400, 409)
         result = client.post(preview, headers=bearer(admin), json=request).json()
         approved = dict(request, preview_digest=result["preview_digest"])
-        grant(client, admin, beer)
+        assert client.post("/v1/plans", headers=beer, json=intent_for(client, beer)).status_code == 200
         assert client.post(TEMPLATES + "/apply", headers=bearer(admin), json=approved).status_code == 409
-        assert client.get(CATALOG, headers=beer).json()["operations"]
+        assert business(client, beer)
 
 
 @pytest.mark.parametrize("change_kind", ["model", "search", "provider", "revoke"])
@@ -347,7 +339,7 @@ def test_change_between_acceptance_and_dispatch_prevents_disclosure(writer, admi
     with managed() as client:
         first = start(client, admin, beer)
         until(client, beer, first, lambda _: writer["writes"])
-        [offer] = client.get(CATALOG, headers=beer).json()["operations"]
+        [offer] = business(client, beer)
         intent = dict(operation=NAME, major=1, offer_revision=offer["offer_revision"],
                       delivery_target="work", input={"prompt": ""}, options={})
         plan = client.post("/v1/plans", headers=beer, json=intent).json()
@@ -361,11 +353,9 @@ def test_change_between_acceptance_and_dispatch_prevents_disclosure(writer, admi
         elif change_kind == "provider":
             writer["headers"].pop(SEARCH)
         else:
-            body = dict(operation=NAME, app="beer", target="work", revision=1)
-            assert client.post(OPS + "/revoke", headers=bearer(admin), json=body).status_code == 200
+            revoke(client, admin, beer)
         writer["blocked"] = False
-        state = until(client, beer, second, lambda x: x["status"] == "waiting")
-        assert state["reason"] == "approval_required"
+        assert stopped(client, admin, second)["reason"] == "approval_required"
         assert len(writer["writes"]) == 1
 
 
@@ -531,7 +521,7 @@ def test_large_essay_sqlite_full_does_not_starve_next_job(writer, admin, beer, m
     writer["status"] = "running"
     with managed() as client:
         first = start(client, admin, beer)
-        [offer] = client.get(CATALOG, headers=beer).json()["operations"]
+        [offer] = business(client, beer)
         intent = dict(operation=NAME, major=1, offer_revision=offer["offer_revision"],
                       delivery_target="work", input={"prompt": ""}, options={})
         plan = client.post("/v1/plans", headers=beer, json=intent).json()

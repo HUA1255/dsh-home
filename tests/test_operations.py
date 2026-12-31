@@ -6,10 +6,10 @@ import pytest
 
 from home_service import operations
 from home_service.inbox_files import Rejected
-from .conftest import bearer
+from .conftest import bearer, business
 from .test_catalog import CATALOG, admin, beer, change, identities, managed
 from .test_inbox import confirm, submit, upload
-from .test_minutes import OPS, brew
+from .test_minutes import brew
 from .test_managed_transcription import voice
 
 
@@ -62,11 +62,7 @@ def test_registered_inline_operation_without_voice_or_upload(monkeypatch, brew, 
         change(client, admin, "add", 0, node="brew")
         change(client, admin, "test", 1, node="brew")
         change(client, admin, "approve", 2, node="brew", capabilities=["content.collect"])
-        view = client.get(OPS, headers=bearer(admin)).json()
-        offer = next(op for op in view["operations"] if op["operation"] == "test.inline")
-        body = dict(revision=0, operation="test.inline", app="beer", target="work", offer_digest=offer["offer_digest"])
-        assert client.post(OPS + "/grant", headers=bearer(admin), json=body).status_code == 200
-        [op] = client.get(CATALOG, headers=beer).json()["operations"]
+        op = next(op for op in business(client, beer) if op["id"] == "test.inline")
         intent = dict(operation=op["id"], major=1, offer_revision=op["offer_revision"],
                       delivery_target="work", input={"kind": "test"}, options={})
         invalid = dict(intent, options={"f": "x"})

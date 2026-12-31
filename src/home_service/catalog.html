@@ -2,7 +2,7 @@
 <html lang="zh-CN">
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>连接与授权 · home</title>
+<title>节点连接 · home</title>
 <style nonce="__NONCE__">
 *{box-sizing:border-box}
 body{margin:0;background:#f4f6f5;color:#183333;font:16px/1.6 system-ui,sans-serif}
@@ -31,7 +31,7 @@ summary{cursor:pointer}
 </style>
 <main>
 <header><strong>home · 管理</strong><a href="/manage/pairings">设备配对 →</a></header>
-<h1>连接与授权</h1>
+<h1>节点连接</h1>
 <section id="login">
   <h2>管理员验证</h2>
   <p>凭据仅在此页使用，刷新或离开后需重新输入。</p>
@@ -41,7 +41,7 @@ summary{cursor:pointer}
   </div>
 </section>
 <div id="controls" hidden>
-  <p>只能添加服务器已配置的节点。测试结果有效期 90 秒。托管转写还须核对预设实例和受限业务权限。批准并授权后，设备可按次确认并提交录音。旧预设只提供只读目录。</p>
+  <p>只能添加服务器已配置的节点。测试结果有效期 90 秒。托管转写还须核对预设实例和受限业务权限。批准后，已配对的设备即可使用。旧预设只提供只读目录。</p>
   <div class="row"><button id="refresh" class="secondary">刷新状态</button><button id="exit" class="secondary">退出管理</button></div>
 </div>
 <p id="message" role="status"></p>
@@ -137,7 +137,7 @@ summary{cursor:pointer}
       if (row.conflict) {
         append(card, "strong", row.conflict === "revision_reused" ? "同版本内容变化，已冻结" : "声明版本回退，已冻结");
         if (row.candidate) {
-          append(card, "p", `候选版本 ${row.candidate.manifest_revision}。重新登记会清除原审批与应用授权。`);
+          append(card, "p", `候选版本 ${row.candidate.manifest_revision}。重新登记会清除原审批。`);
           for (const cap of row.candidate.capabilities) describe(card, "候选 · " + cap.id, cap);
           button(card, "核实后重新登记", "resolve", "stop");
         }
@@ -166,76 +166,9 @@ summary{cursor:pointer}
         else if (row.state === "approved" && row.health === "healthy") button(item, "批准此项", "accept", "", fields);
       }
     }
-    if (!voice) {
-      append(card, "p", "批准连接后，请在下方单独授权应用、操作和收件目标。");
-      return;
-    }
-    if (row.can_grant) grantForm(card, "授权转写", fields => update("/beebox/grant", {revision:row.revision, ...fields}));
-    for (const grant of row.grants) {
-      const line = append(card, "div", "", "row between grant");
-      append(line, "span", grant.app + " → " + grant.target);
-      button(line, "撤销授权", "revoke", "stop", () => grant);
-    }
   }
 
-  function grantForm(card, label, grant) {
-    append(card, "p", "授权范围为该应用中已获配对批准且拥有此收件目标的设备。");
-    const form = append(card, "div", "", "row");
-    const field = label => {
-      const el = append(form, "input", "");
-      el.placeholder = label;
-      el.setAttribute("aria-label", label);
-      el.maxLength = 64;
-      el.autocomplete = "off";
-      el.autocapitalize = "none";
-      el.spellcheck = false;
-      el.oninput = () => {
-        if (token && el.value.includes(token)) {
-          el.value = "";
-          note("请检查应用标识和收件目标。", true);
-        }
-      };
-      return el;
-    };
-    const app = field("应用标识"), target = field("收件目标");
-    append(form, "button", label).onclick = () => {
-      if ([app, target].some(el => el.value.includes(token))) {
-        app.value = target.value = "";
-        note("请检查应用标识和收件目标。", true);
-        return;
-      }
-      if (![app, target].every(el => /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/.test(el.value))) {
-        note("标识须以字母或数字开头，可含点、短横线、下划线，最多 64 字符。", true);
-        return;
-      }
-      grant({app:app.value, target:target.value});
-    };
-  }
-
-  const operationsPath = "/admin/v1/operations";
-  function renderOperations({revision, operations, grants}) {
-    const card = append(cards, "section", "");
-    append(card, "h2", "按操作授权");
-    append(card, "p", "逐项核对材料和去向。授权后设备仍须逐次确认。");
-    if (!operations.length) append(card, "p", "暂无可授权的组合操作。请先核对连接、能力审批和模型配置。");
-    for (const item of operations) {
-      const block = append(card, "div", "", "grant");
-      append(block, "strong", item.title + " · " + item.operation);
-      for (const flow of item.data_use) append(block, "p", flow.material + " → " + flow.destination);
-      append(block, "small", "交付 " + item.required_outputs.join("、"));
-      grantForm(block, "批准上述去向并授权", fields =>
-        update("/grant", {revision, operation:item.operation, offer_digest:item.offer_digest, ...fields}, operationsPath));
-    }
-    for (const {app, target, operation, offer_digest} of grants) {
-      const line = append(card, "div", "", "row between grant");
-      const active = operations.some(o => o.operation === operation && o.offer_digest === offer_digest);
-      append(line, "span", operation + " · " + app + " → " + target + (active ? " · 有效" : " · 待核对"));
-      append(line, "button", "撤销授权", "stop").onclick = () =>
-        update("/revoke", {revision, operation, app, target}, operationsPath);
-    }
-  }
-
-  async function update(suffix = "", data, base = "/admin/v1/connections") {
+  async function update(suffix = "", data) {
     if (pending || !token) return;
     const current = new AbortController();
     pending = current;
@@ -250,13 +183,12 @@ summary{cursor:pointer}
       return response.json();
     };
     try {
-      if (data) await request(base + suffix, data);
+      if (data) await request("/admin/v1/connections" + suffix, data);
       if (current !== pending) return;
-      const [result, permissions] = await Promise.all([request("/admin/v1/connections"), request(operationsPath)]);
+      const result = await request("/admin/v1/connections");
       if (current !== pending) return;
       cards.replaceChildren();
       result.connections.forEach(render);
-      renderOperations(permissions);
       controls.hidden = false;
       login.hidden = true;
       note(data ? "操作已记录，请核对最新状态。" : "已读取当前状态。");
@@ -265,7 +197,7 @@ summary{cursor:pointer}
       if (status === 401 || status === 403 || !login.hidden) exit();
       if (status === 401 || status === 403) note("验证失败，请检查管理员凭据。", true);
       else if (status === 409) note("状态已变化或不允许该操作，请刷新后核对。", true);
-      else note("未确认结果，请刷新核对连接和授权。", true);
+      else note("未确认结果，请刷新核对连接。", true);
     } finally {
       if (current === pending) pending = null;
     }

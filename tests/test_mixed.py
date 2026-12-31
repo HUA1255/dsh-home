@@ -5,9 +5,9 @@ import json
 import httpx
 import pytest
 
-from .conftest import bearer
+from .conftest import bearer, business, revoke, stopped
 from .fake_brew import NOTE_URL, WECHAT_URL, X_URL, collect_result, resolve_reply, x_post
-from .test_article import OPS, PNG, Content, finish, illustrated
+from .test_article import PNG, Content, finish, illustrated
 from .test_catalog import ADMIN, CATALOG, admin, beer, change, identities, managed
 from .test_inbox import confirm, submit
 from .test_managed_transcription import until, voice
@@ -55,17 +55,11 @@ def approve(client, admin):
         change(client, admin, "test", 1, node=node)
         change(client, admin, "approve", 2, node=node,
                capabilities=["speech.transcribe"] if node == "beebox" else ["link.resolve", "content.collect"])
-    return client.get(OPS, headers=bearer(admin)).json()
 
 
 def grant(client, admin, beer):
-    view = approve(client, admin)
-    assert not client.get(CATALOG, headers=beer).json()["operations"]
-    offer = next(op for op in view["operations"] if op["operation"] == NAME)
-    body = dict(revision=view["revision"], operation=NAME, app="beer", target="work",
-                offer_digest=offer["offer_digest"])
-    assert client.post(OPS + "/grant", headers=bearer(admin), json=body).status_code == 200
-    [op] = client.get(CATALOG, headers=beer).json()["operations"]
+    approve(client, admin)
+    op = next(op for op in business(client, beer) if op["id"] == NAME)
     assert op["id"] == NAME and op["required_outputs"] == ["source.json"]
     return dict(operation=NAME, major=1, offer_revision=op["offer_revision"],
                 delivery_target="work", input={"kind": "link.url", "url": WECHAT_URL}, options={})
@@ -83,10 +77,11 @@ def test_both_destinations_must_be_approved(content, admin, beer):
         assert not content.calls
 
 
-def test_file_only_transcription_never_unlocks_direct(content, voice, admin):
+def test_file_only_transcription_never_unlocks_direct(content, voice, admin, beer):
     voice.capability["accepts"] = ["audio.file"]
     with managed() as client:
-        assert [op["operation"] for op in approve(client, admin)["operations"]] == ["article.save"]
+        approve(client, admin)
+        assert [op["id"] for op in business(client, beer)] == ["audio.transcribe", "article.save"]
 
 
 def start(client, admin, beer, url=WECHAT_URL):
@@ -350,9 +345,9 @@ def test_new_media_cannot_reuse_stale_job_number(content, voice, admin, beer):
         assert not status["retryable"] and voice.calls.count("/v1/jobs") == 2
 
 
-def test_direct_authorization_revocation_stops_video_before_job(content, voice, admin, beer):
+def test_device_revocation_stops_video_before_job(content, voice, admin, beer):
     video(content, voice)
-    # 先核准并试算，待派单复核阻塞时撤销本操作授权。
+    # 先核准并试算，待派单复核阻塞时撤销设备。
     with managed() as client:
         form = grant(client, admin, beer)
         form["input"]["url"] = X_URL
@@ -362,10 +357,9 @@ def test_direct_authorization_revocation_stops_video_before_job(content, voice, 
         voice.calls.clear()
         run = submit(client, beer, dict(form, plan_id=plan["plan_id"], request_id="revoke1")).json()
         until(client, beer, run, lambda _: "/v1/health" in voice.calls)
-        assert client.post(OPS + "/revoke", headers=bearer(admin), json=dict(
-            revision=1, operation=NAME, app="beer", target="work")).is_success
+        revoke(client, admin, beer)
         voice.block = None
-        assert finish(client, beer, run, "waiting")["reason"] == "approval_required"
+        assert stopped(client, admin, run)["reason"] == "approval_required"
         assert "/v1/jobs" not in voice.calls
 
 
@@ -442,7 +436,7 @@ def test_refresh_site_refusal_is_distinct_from_business_denial(content, voice, a
         status = finish(client, beer, run, "failed" if restricted else "waiting")
         assert status["step"] == "refresh" and not status["retryable"]
         assert status["reason"] == ("site_restricted" if restricted else "approval_required")
-        assert bool(client.get(CATALOG, headers=beer).json()["operations"]) == restricted
+        assert any(op["id"] == NAME for op in business(client, beer)) == restricted
         assert voice.calls.count("/v1/jobs") == 1
 
 

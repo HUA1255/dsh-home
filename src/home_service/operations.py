@@ -1,17 +1,10 @@
-"""内置业务操作。审批绑定操作、目标、连接、能力声明和实际外发目的地。"""
+"""内置业务操作。已配对设备可用全部操作，已受理的运行绑定受理时的节点、能力和去向。"""
 
 import json
-import time
-
-from fastapi import Request
-from fastapi.concurrency import run_in_threadpool
-from fastapi.responses import JSONResponse
 
 from . import article, managed_essay, minutes, mixed, registry, summary, template_admin, video
-from .catalog import Grant, _version, invalid_change
-from .identity import bearer, is_current_admin
+from .catalog import _version
 from .inbox_files import Rejected
-from .management import Identifier, read_form
 
 
 BUILTINS = {
@@ -26,22 +19,12 @@ BUILTINS = {
 FILE_OPERATIONS = ("meeting.minutes", "text.summarize")
 
 
-class OperationGrant(Grant):
-    operation: Identifier
-    offer_digest: str | None = None
-
-
 def migrate(db):
     template_admin.migrate(db)
     for module in BUILTINS.values():
         module.migrate(db)
     db.execute("""CREATE TABLE IF NOT EXISTS home_operation_runs (
         run_id TEXT PRIMARY KEY, epoch INTEGER NOT NULL, snapshot TEXT NOT NULL)""")
-    db.execute("""CREATE TABLE IF NOT EXISTS home_operation_grants (
-        operation TEXT, app TEXT, target TEXT, offer_digest TEXT NOT NULL, epoch INTEGER NOT NULL,
-        PRIMARY KEY(operation,app,target))""")
-    db.execute("""CREATE TABLE IF NOT EXISTS home_operation_audit (
-        revision INTEGER PRIMARY KEY, occurred_at REAL, action TEXT, operation TEXT, scope TEXT, offer_digest TEXT)""")
 
 
 def binding(db, inbox, name):
@@ -103,95 +86,32 @@ def _spec(name, module, template, caps, nodes, primary):
 
 def offers(db, inbox, user):
     result = []
-    for name in BUILTINS:
-        grants = db.execute("""SELECT target,epoch,offer_digest FROM home_operation_grants
-                            WHERE operation=? AND app=? ORDER BY target""", (name, user.app)).fetchall()
-        if not grants or not (spec := binding(db, inbox, name)):
+    for name in BUILTINS if user.targets else ():
+        if not (spec := binding(db, inbox, name)):
             continue
-        digest = spec["offer_digest"]
-        targets = {target: epoch for target, epoch, version in grants
-                   if target in user.targets and version in (digest, spec.get("full_digest"))}
-        if targets:
-            offer = spec["offer"]
-            if spec.get("unavailable"):
-                offer = {**offer, "input": {**offer["input"], "unavailable": spec["unavailable"]}}
-            result.append({**offer, "id": name, "major": 1, "state": "ready", "approval": "per_run",
-                           "delivery_targets": sorted(targets),
-                           "offer_revision": _version(user.device_id, user.app, digest, targets)})
+        offer = spec["offer"]
+        if spec.get("unavailable"):
+            offer = {**offer, "input": {**offer["input"], "unavailable": spec["unavailable"]}}
+        targets = sorted(user.targets)
+        result.append({**offer, "id": name, "major": 1, "state": "ready", "approval": "per_run",
+                       "delivery_targets": targets,
+                       "offer_revision": _version(user.device_id, user.app, spec["offer_digest"], targets)})
     return result
 
 
-def manage(inbox, token, action=None, change=None):
-    with inbox.store.transaction(write=change is not None) as db:
-        if not is_current_admin(db, token):
-            raise Rejected(401, "UNAUTHORIZED")
-        revision = db.execute("SELECT coalesce(max(revision),0) FROM home_operation_audit").fetchone()[0]
-        specs = {name: spec for name in BUILTINS if (spec := binding(db, inbox, name))}
-        if change:
-            key = (change.operation, change.app, change.target)
-            if inbox.guard.matches(db, change.app, change.target):
-                raise Rejected(400, "INVALID_CHANGE")
-            if change.revision != revision:
-                raise Rejected(409, "GRANT_CONFLICT")
-            revision += 1
-            if action == "grant":
-                spec = specs.get(change.operation)
-                if not spec or change.offer_digest != spec["offer_digest"]:
-                    raise Rejected(409, "OFFER_CHANGED")
-                result = db.execute("""INSERT INTO home_operation_grants VALUES (?,?,?,?,?)
-                    ON CONFLICT(operation,app,target) DO UPDATE SET epoch=excluded.epoch,
-                    offer_digest=excluded.offer_digest WHERE offer_digest != excluded.offer_digest""",
-                    (*key, change.offer_digest, revision))
-            else:
-                result = db.execute("DELETE FROM home_operation_grants WHERE operation=? AND app=? AND target=?", key)
-            if result.rowcount != 1:
-                raise Rejected(409, "GRANT_CONFLICT")
-            db.execute("INSERT INTO home_operation_audit VALUES (?,?,?,?,?,?)",
-                       (revision, time.time(), action, change.operation, _version(*key),
-                        change.offer_digest if action == "grant" else None))
-        return {"revision": revision, "operations": [
-            {"operation": name, "offer_digest": spec["offer_digest"], **spec["offer"]}
-            for name, spec in specs.items()],
-            "grants": [dict(r) for r in db.execute("SELECT * FROM home_operation_grants ORDER BY epoch")]}
-
-
-def mount(admin, inbox):
-    template_admin.mount(admin, inbox)
-
-    @admin.get("/v1/operations")
-    def read(request: Request):
-        return manage(inbox, bearer(request))
-
-    @admin.post("/v1/operations/{action}")
-    async def change(request: Request, action: str):
-        if action not in ("grant", "revoke"):
-            raise Rejected(404, "UNKNOWN_ACTION")
-        form = await read_form(request, OperationGrant, invalid_change)
-        if isinstance(form, JSONResponse):
-            return form
-        return await run_in_threadpool(manage, inbox, bearer(request), action, form)
-
-
-def grant_epoch(db, inbox, row):
+def current(db, inbox, row):
     spec = binding(db, inbox, row["operation"])
-    if spec:
-        if (row["operation"] == "article.save" and "image.read" not in spec["models"]
-                and json.loads(row["payload"])["options"].get("read_images")):
-            return
-        grant = db.execute("""SELECT epoch FROM home_operation_grants
-            WHERE operation=? AND app=? AND target=? AND offer_digest IN (?,?)""",
-            (row["operation"], row["app"], row["target"], spec["offer_digest"], spec.get("full_digest"))).fetchone()
-        if grant:
-            return grant[0], spec
+    if (spec and row["operation"] == "article.save" and "image.read" not in spec["models"]
+            and json.loads(row["payload"])["options"].get("read_images")):
+        return
+    return spec
 
 
 def accept(db, inbox, row):
-    approved = grant_epoch(db, inbox, row)
-    if not approved:
+    if not (spec := current(db, inbox, row)):
         raise Rejected()
-    epoch, spec = approved
-    db.execute("INSERT INTO home_operation_runs VALUES (?,?,?)", (row["run_id"], epoch, json.dumps(spec)))
-    return epoch
+    db.execute("INSERT INTO home_operation_runs VALUES (?,0,?)", (row["run_id"], json.dumps(spec)))
+    return 0
 
 
 def original(db, row):
@@ -249,8 +169,10 @@ def voice_slot(db, inbox, row):
 def authorized(db, inbox, row):
     from .transcription import device_allowed
 
-    approved = grant_epoch(db, inbox, row)
-    if not approved or not device_allowed(db, row):
+    spec = current(db, inbox, row)
+    if not spec or not device_allowed(db, row):
         return False
-    return db.execute("SELECT 1 FROM home_operation_runs WHERE run_id=? AND epoch=?",
-                      (row["run_id"], approved[0])).fetchone() is not None
+    # 节点、能力和去向须与受理时相同。只有读图的就绪状态变化时，完整摘要不变。
+    saved = original(db, row)
+    return bool({saved["offer_digest"], saved.get("full_digest")} - {None}
+                & {spec["offer_digest"], spec.get("full_digest")})

@@ -10,14 +10,13 @@ import pytest
 
 from home_service import recovery
 
-from .conftest import bearer
+from .conftest import bearer, business
 from .test_catalog import ADMIN, CATALOG, admin, approve_voice, beer, change, identities, managed
 from .test_delivery import ack
 from .test_inbox import confirm, submit
 from .test_managed_transcription import Voice, prepare, until, voice
 
 NAME = "video.transcribe"
-OPS = "/admin/v1/operations"
 URL = "https://www.bilibili.com/video/BV1xx411c7mD?p=2"
 
 
@@ -48,16 +47,8 @@ def site(voice, monkeypatch):
     return voice
 
 
-def grant(client, admin, name=NAME, target="work"):
-    view = client.get(OPS, headers=bearer(admin)).json()
-    op = next(op for op in view["operations"] if op["operation"] == name)
-    response = client.post(OPS + "/grant", headers=bearer(admin), json=dict(
-        operation=name, revision=view["revision"], app="beer", target=target, offer_digest=op["offer_digest"]))
-    assert response.status_code == 200, response.text
-
-
 def offered(client, beer, name=NAME):
-    return next(op for op in client.get(CATALOG, headers=beer).json()["operations"] if op["id"] == name)
+    return next(op for op in business(client, beer) if op["id"] == name)
 
 
 def form(client, beer, url=URL, **options):
@@ -67,7 +58,6 @@ def form(client, beer, url=URL, **options):
 
 def start(client, admin, beer, url=URL, **options):
     approve_voice(client, admin)
-    grant(client, admin)
     intent = form(client, beer, url, **options)
     plan = client.post("/v1/plans", headers=beer, json=intent)
     assert plan.status_code == 200, plan.text
@@ -112,7 +102,6 @@ def test_supported_link_is_transcribed_and_delivered_with_verified_source(site, 
 def test_unsupported_link_rejected_before_any_plan(site, admin, beer, url):
     with managed() as client:
         approve_voice(client, admin)
-        grant(client, admin)
         response = client.post("/v1/plans", headers=beer, json=form(client, beer, url))
         assert response.status_code == 400 and response.json()["code"] == "UNSUPPORTED_LINK"
         assert not site.bodies
@@ -122,7 +111,6 @@ def test_readiness_changes_do_not_invalidate_grant_and_are_explained(site, admin
     site.capability["link_readiness"]["youtube"] = {"asr": False, "asr_without_diarization": False, "subtitles": False}
     with managed() as client:
         approve_voice(client, admin)
-        grant(client, admin)
         before = offered(client, beer)
         assert before["input"]["unavailable"] == [{"platform": "youtube", "reason": "site_unready"}]
         blocked = client.post("/v1/plans", headers=beer, json=form(client, beer, "https://youtu.be/a"))

@@ -77,25 +77,24 @@ def authorized(legacy, tmp_path, monkeypatch):
     with managed() as client:
         session = exchange(client, approved(client, bearer(admin))).json()
     device = session["session"]
-    device_id = session["device_id"]
-    monkeypatch.setenv("HOME_HISTORY_DEVICE_ID", device_id)
     return bearer(device)
 
 
-def test_history_requires_current_device_and_explicit_local_scope(authorized, monkeypatch, tmp_path):
+def test_every_paired_device_reads_history_until_revoked(authorized, tmp_path):
     store = IdentityStore(tmp_path / "home.sqlite3")
     admin = store.local_admin(rotate=True)
     other = bearer(store.approve_device(admin, app="beer", targets=["work"]))
     with managed() as client:
         device_id = client.get("/v1/identity", headers=authorized).json()["device_id"]
         for path in ["/v1/history", "/v1/history/old", AUDIO]:
-            for headers, status in [({}, 401), (AUTH, 401), (bearer(admin), 403), (other, 403)]:
+            for headers, status in [({}, 401), (AUTH, 401), (bearer(admin), 403)]:
                 response = client.get(path + "?device_id=" + device_id, headers=headers)
                 assert response.status_code == status and "旧" not in response.text
             assert client.get("http://testserver" + path, headers=authorized).status_code == 403
             assert client.delete(path, headers=authorized).status_code == 405
             assert client.post(path, headers=authorized).status_code == 405
         page = client.get("/v1/history", headers=authorized)
+        assert client.get("/v1/history", headers=other).json() == page.json()
         assert page.headers["cache-control"] == "no-store"
         sample = Path(__file__).parents[1] / "contracts/v1/history.json"
         contract = json.loads(sample.read_text(encoding="utf-8"))
@@ -104,14 +103,11 @@ def test_history_requires_current_device_and_explicit_local_scope(authorized, mo
             **OLD, "markdown": "旧文字稿", "srt": "旧字幕", "summary": "旧摘要",
             "image_text": None, "note_text": None}
         assert client.get("/v1/history/missing", headers=authorized).status_code == 404
-    monkeypatch.delenv("HOME_HISTORY_DEVICE_ID")
-    with managed() as client:
-        assert client.get("/v1/history", headers=authorized).status_code == 403
-    monkeypatch.setenv("HOME_HISTORY_DEVICE_ID", device_id)
     with managed() as client:
         assert client.post(f"/admin/v1/devices/{device_id}/revoke", headers=bearer(admin)).status_code == 200
         for path in ["/v1/history", "/v1/history/old", AUDIO]:
             assert client.get(path, headers=authorized).status_code == 401
+        assert client.get("/v1/history", headers=other).status_code == 200
 
 
 @pytest.mark.parametrize("legacy", ["links"], indirect=True)

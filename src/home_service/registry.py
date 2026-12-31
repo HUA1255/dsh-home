@@ -312,6 +312,11 @@ def audit_scope(current, name=None):
                        "capabilities": [{k: cap[k] for k in ("id", "major", "version")} for cap in selected]})
 
 
+def interrupt(snapshot, revision):
+    """推进节点代次。旧版按应用保存的代次一并推进，退回旧版仍能识别中断。"""
+    snapshot["_epochs"] = dict.fromkeys((*snapshot["_epochs"], "*"), revision)
+
+
 def review(current, name, action):
     for cap in current.get("capabilities", []):
         if cap["id"] != name:
@@ -328,6 +333,6 @@ def review(current, name, action):
         current.setdefault("_reviews", {})[name] = current["revision"] + 1
         if name == "speech.transcribe":
             current["_approval"] = current["revision"] + 1
-            current["_epochs"] = dict.fromkeys(current["_epochs"], current["_approval"])
+            interrupt(current, current["_approval"])
         return True
     return False
