@@ -138,8 +138,9 @@ def dispatch(inbox, row):
         if not task or task["state"] != "queued":
             return
         if not operations.authorized(db, inbox, row):
-            update(db, row, "waiting", reason="approval_required")
+            update(db, row, "waiting", reason="node_unverified")
             return
+        operations.adopt(db, inbox, row)
         headers = operations.model_headers(db, row, "research.essay")
         update(db, row, "dispatching")
         return headers
@@ -148,12 +149,6 @@ def dispatch(inbox, row):
 def record(inbox, row, state, *, files=None, **fields):
     with inbox.store.transaction() as db:
         task = current(db, row)
-        if fields.get("reason") == "approval_required":
-            from . import operations
-
-            operations.invalidate_destination(db, inbox, row, "research.essay")
-        if state == "waiting" and not fields:
-            fields["reason"] = "submission_unknown" if task["state"] == "dispatching" else "node_unverified"
         if task["reason"] == "remote_cancel_unavailable" and fields.get("job_id"):
             db.execute("UPDATE home_essay_attempts SET job_id=? WHERE run_id=? AND attempt=?",
                        (fields["job_id"], row["run_id"], row["attempt"]))
@@ -231,8 +226,7 @@ async def process(inbox, row):
     from . import operations
 
     if row["state"] == "dispatching":
-        await run_in_threadpool(record, inbox, row, "waiting")
-        return
+        raise registry.Unverified  # 上次进程在提交途中中断，由 pause 续接。
     with inbox.store.transaction(write=False) as db:
         slot = operations.brew_slot(db, inbox, row)
     payload = json.loads(row["payload"])
@@ -244,8 +238,7 @@ async def process(inbox, row):
                 raise registry.Unverified
             job = job_from(await read_job(inbox, row, client, slot, f"/v1/jobs/{job_id}"), job_id)
             if mismatch(job):
-                await run_in_threadpool(record, inbox, row, "waiting", reason="approval_required")
-                return
+                raise registry.DestinationChanged
         elif row["state"] != "queued":
             raise registry.Unverified
         if row["state"] == "queued" and (not job_id or (job["status"] == "failed" and job["retryable"])):
@@ -259,12 +252,10 @@ async def process(inbox, row):
                 response = await client.post("/v1/jobs", headers=headers,
                                              json=dict(kind="essay", prompt=prompt, avoid_titles=titles))
             if response.status_code == 412:
-                await run_in_threadpool(record, inbox, row, "waiting", reason="approval_required")
-                return
+                raise registry.DestinationChanged
             job = job_from(response, job_id, created=not job_id)
             if mismatch(job):
-                await run_in_threadpool(record, inbox, row, "waiting", reason="approval_required", job_id=job["id"])
-                return
+                raise registry.DestinationChanged
             await run_in_threadpool(record, inbox, row, "running", job_id=job["id"])
             return
         if job["status"] == "failed":
@@ -278,12 +269,22 @@ async def process(inbox, row):
             await run_in_threadpool(record, inbox, row, "running", delay=3)
 
 
+def insert(db, run_id, attempt, job_id=None, delay=0):
+    db.execute("INSERT INTO home_essay_attempts(run_id,attempt,state,job_id,next_check) VALUES (?,?,'queued',?,?)",
+               (run_id, attempt, job_id, time.time() + delay))
+
+
+def again(db, row):
+    insert(db, row["run_id"], row["attempt"] + 1, delay=article.RESEND_DELAY)
+
+
 async def advance(inbox, row):
     try:
         await process(inbox, row)
     except (httpx.HTTPError, httpx.InvalidURL, ValueError, KeyError, TypeError,
             registry.Unverified, Rejected, OSError, RecursionError, sqlite3.Error) as exc:
-        await run_in_threadpool(article.pause, inbox, row, exc, active=active, update=update)
+        await run_in_threadpool(article.pause, inbox, row, exc, table="home_essay_attempts",
+                                active=active, update=update, again=again)
 
 
 async def serve(inbox):
@@ -312,15 +313,9 @@ def control(db, inbox, row, retry):
         if task["cancel_requested_at"] is not None:
             return
         db.execute("INSERT INTO home_essay_cancellations VALUES (?,?,?)", (row["run_id"], time.time(), task["reason"]))
-        if (task["state"] in ("running", "dispatching") or task["reason"] == "submission_unknown"
-                or task["job_id"] and (task["state"] == "waiting" or task["reason"] == "read_interrupted")):
-            update(db, task, "waiting", reason="remote_cancel_unavailable")
-        else:
-            update(db, task, "cancelled")
+        remote = task["state"] in ("running", "dispatching") or (task["job_id"] and task["state"] == "waiting")
+        update(db, task, "cancelled", reason="remote_cancel_unavailable" if remote else None)
         return
     if retry.attempt != task["attempt"] or task["state"] != "failed" or not task["retryable"]:
         raise Rejected(409, "NOT_RETRYABLE")
-    # 读中断后只续查。若此时发现远端失败，另行确认才能重试计费任务。
-    state = "running" if task["reason"] == "read_interrupted" else "queued"
-    db.execute("INSERT INTO home_essay_attempts(run_id,attempt,state,job_id) VALUES (?,?,?,?)",
-               (row["run_id"], task["attempt"] + 1, state, task["job_id"]))
+    insert(db, row["run_id"], task["attempt"] + 1, None if task["reason"] in article.FRESH else task["job_id"])

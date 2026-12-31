@@ -95,7 +95,7 @@ def writer(node, monkeypatch):
             return httpx.Response(200, json=node["manifest"], headers=node["headers"])
         if request.method == "POST":
             node["writes"].append((path, json.loads(request.content or b"{}")))
-            assert request.headers[MODEL] == "example/a" and request.headers[SEARCH] == "tavily"
+            assert request.headers[MODEL] == node["headers"][MODEL] and request.headers[SEARCH] == "tavily"
             while node.get("blocked"):
                 await asyncio.sleep(.01)
             if node.get("timeout"):
@@ -156,27 +156,32 @@ def test_replay_publishes_original_citations_once(writer, admin, beer):
     assert writer["writes"] == [("/v1/jobs", {"kind": "essay", "prompt": "野花", "avoid_titles": ["旧标题"]})]
 
 
-@pytest.mark.parametrize("failure", ["timeout", "interrupted", "reject", "queued_switch"])
-def test_uncertain_dispatch_never_resubmits_and_destination_denial_invalidates(writer, admin, beer, failure):
+@pytest.mark.parametrize("failure,reason", [("timeout", "submission_unknown"), ("reject", "destination_changed"),
+                                            ("queued_switch", "destination_changed")])
+def test_refused_or_lost_dispatch_resends_twice_then_can_be_retried(writer, admin, beer, failure, reason):
     if failure == "queued_switch":
         writer.update(status="failed", error="DESTINATION_MISMATCH")
     else:
-        writer["blocked" if failure == "interrupted" else failure] = True
+        writer[failure] = True
+    with managed() as client:
+        run = start(client, admin, beer)
+        state = until(client, beer, run, lambda r: r["status"] == "failed" and r["attempt"] == 3)
+        assert state["reason"] == reason and state["retryable"] and business(client, beer)
+        assert [path for path, _ in writer["writes"]] == ["/v1/jobs"] * 3
+        writer.update(timeout=False, reject=False, status="succeeded", error=None)
+        assert client.post(run["status_url"] + "/retry", headers=beer, json={"attempt": 3}).status_code == 202
+        until(client, beer, run, lambda r: r["status"] == "succeeded")
+
+
+def test_restart_during_dispatch_sends_again(writer, admin, beer):
+    writer["blocked"] = True
     with managed() as client:
         run = start(client, admin, beer)
         until(client, beer, run, lambda _: writer["writes"])
-        if failure != "interrupted":
-            until(client, beer, run, lambda r: r["status"] == "waiting")
     writer["blocked"] = False
     with managed() as client:
-        state = until(client, beer, run, lambda r: r["status"] == "waiting")
-        if failure in ("timeout", "interrupted"):
-            assert state["reason"] == "submission_unknown"
-        else:
-            assert state["reason"] == "approval_required"
-            assert not business(client, beer)
-        assert client.post(run["status_url"] + "/retry", headers=beer, json={"attempt": 1}).status_code != 202
-        assert len(writer["writes"]) == 1
+        until(client, beer, run, lambda r: r["status"] == "succeeded")
+        assert len(writer["writes"]) == 2
 
 
 def test_retry_only_original_failed_job_once_after_restart(writer, admin, beer):
@@ -200,7 +205,7 @@ def test_cancel_during_submission_stops_polling_without_claiming_remote_cancel(w
         until(client, beer, run, lambda _: writer["writes"])
         cancelled = client.post(run["status_url"] + "/cancel", headers=beer).json()
         writer["blocked"] = False
-        assert cancelled["status"] == "waiting" and cancelled["reason"] == "remote_cancel_unavailable"
+        assert cancelled["status"] == "cancelled" and cancelled["reason"] == "remote_cancel_unavailable"
     with managed() as client:
         assert client.get(run["status_url"], headers=beer).json() == cancelled
         assert not writer["reads"]
@@ -213,8 +218,8 @@ def test_bad_result_cannot_be_delivered(writer, admin, beer, field, value):
     writer["essay"][field] = value
     with managed() as client:
         run = start(client, admin, beer)
-        state = until(client, beer, run, lambda x: x["status"] in ("waiting", "succeeded"))
-        assert state["status"] == "waiting"
+        state = until(client, beer, run, lambda x: x["status"] in ("failed", "succeeded"))
+        assert state["status"] == "failed"
         assert client.get("/v1/deliveries", headers=beer).json()["deliveries"] == []
 
 
@@ -228,9 +233,9 @@ def test_reference_file_must_fit_beer_utf8_byte_limit(writer, admin, beer, extra
     refs[0]["title"] = "图" * chars + "a" * tail
     with managed() as client:
         run = start(client, admin, beer)
-        state = until(client, beer, run, lambda x: x["status"] in ("waiting", "succeeded"))
+        state = until(client, beer, run, lambda x: x["status"] in ("failed", "succeeded"))
         if extra:
-            assert state["status"] == "waiting" and state["reason"] == "node_unverified"
+            assert state["status"] == "failed" and state["reason"] == "result_invalid"
             assert not client.get("/v1/deliveries", headers=beer).json()["deliveries"]
         else:
             assert state["status"] == "succeeded"
@@ -247,8 +252,8 @@ def test_reference_url_unreadable_by_beer_blocks_publication(writer, admin, beer
     writer["essay"]["references"][0]["url"] = url
     with managed() as client:
         run = start(client, admin, beer)
-        state = until(client, beer, run, lambda x: x["status"] in ("waiting", "succeeded"))
-        assert state["status"] == "waiting" and state["reason"] == "node_unverified"
+        state = until(client, beer, run, lambda x: x["status"] in ("failed", "succeeded"))
+        assert state["status"] == "failed" and state["reason"] == "result_invalid"
         assert not client.get("/v1/deliveries", headers=beer).json()["deliveries"]
 
 
@@ -332,7 +337,7 @@ def test_unsupported_template_and_stale_impact_never_apply(node, admin, beer):
         assert business(client, beer)
 
 
-@pytest.mark.parametrize("change_kind", ["model", "search", "provider", "revoke"])
+@pytest.mark.parametrize("change_kind", ["search", "provider", "revoke"])
 def test_change_between_acceptance_and_dispatch_prevents_disclosure(writer, admin, beer, change_kind):
     # 首个请求阻塞单调度器，在第二个已受理但尚未派发时更改授权。
     writer["blocked"] = True
@@ -345,9 +350,7 @@ def test_change_between_acceptance_and_dispatch_prevents_disclosure(writer, admi
         plan = client.post("/v1/plans", headers=beer, json=intent).json()
         assert confirm(client, beer, plan).status_code == 200
         second = submit(client, beer, dict(intent, plan_id=plan["plan_id"], request_id="second")).json()
-        if change_kind == "model":
-            writer["headers"][MODEL] = "example/b"
-        elif change_kind == "search":
+        if change_kind == "search":
             cap = writer["manifest"]["capabilities"][0]
             cap["search"]["ready"] = cap["ready"] = False
         elif change_kind == "provider":
@@ -355,11 +358,24 @@ def test_change_between_acceptance_and_dispatch_prevents_disclosure(writer, admi
         else:
             revoke(client, admin, beer)
         writer["blocked"] = False
-        assert stopped(client, admin, second)["reason"] == "approval_required"
+        assert stopped(client, admin, second)["reason"] == "node_unverified"
         assert len(writer["writes"]) == 1
 
 
-def test_lost_retry_receipt_never_uses_known_failed_job_to_resend(writer, admin, beer):
+def test_model_switched_after_acceptance_is_used_directly(writer, admin, beer):
+    writer["blocked"] = True
+    with managed() as client:
+        run = start(client, admin, beer)
+        until(client, beer, run, lambda _: writer["writes"])
+        writer["headers"][MODEL] = "example/b"
+        writer.update(blocked=False, reject=True)
+        until(client, beer, run, lambda r: r["attempt"] > 1)
+        writer["reject"] = False
+        until(client, beer, run, lambda r: r["status"] == "succeeded")
+        assert business(client, beer)[0]["state"] == "ready"
+
+
+def test_lost_retry_receipt_reads_the_original_job(writer, admin, beer):
     writer["status"] = "failed"
     with managed() as client:
         run = start(client, admin, beer)
@@ -367,11 +383,8 @@ def test_lost_retry_receipt_never_uses_known_failed_job_to_resend(writer, admin,
         writer["timeout"] = True
         url = run["status_url"] + "/retry"
         assert client.post(url, headers=beer, json={"attempt": 1}).status_code == 202
-        result = until(client, beer, run, lambda x: x["status"] == "waiting")
-        assert result["reason"] == "submission_unknown"
-    with managed() as client:
-        assert client.post(url, headers=beer, json={"attempt": 2}).status_code == 409
-        assert client.get(run["status_url"], headers=beer).json() == result
+        state = until(client, beer, run, lambda x: x["status"] == "failed" and x["attempt"] == 2)
+        assert state["reason"] == "essay_failed" and state["retryable"]
     assert [path for path, _ in writer["writes"]] == ["/v1/jobs", "/v1/jobs/essay1/retry"]
 
 
@@ -436,13 +449,13 @@ def test_transient_probe_before_dispatch_has_bounded_retries(writer, admin, beer
         run = start(client, admin, beer)
         if count == 5:
             failed = until(client, beer, run, lambda r: r["status"] in ("failed", "waiting"))
-            assert failed["reason"] == "probe_interrupted" and failed["retryable"] and not writer["writes"]
-            assert client.post(run["status_url"] + "/retry", headers=beer, json={"attempt": 1}).status_code == 202
+            assert failed["reason"] == "node_unverified" and not writer["writes"]
+            assert client.post(run["status_url"] + "/recheck", headers=beer).status_code == 202
         until(client, beer, run, lambda r: r["status"] == "succeeded")
         assert not writer["probe_outage"] and len(writer["writes"]) == 1
 
 
-@pytest.mark.parametrize("reason", ["node_unverified", "read_interrupted", "submission_unknown", "essay_failed"])
+@pytest.mark.parametrize("reason", ["result_invalid", "node_unverified", "essay_failed"])
 def test_cancellation_keeps_first_time_and_cause_after_restart(writer, admin, beer, monkeypatch, reason):
     from itertools import count
     from types import SimpleNamespace
@@ -450,12 +463,10 @@ def test_cancellation_keeps_first_time_and_cause_after_restart(writer, admin, be
     from home_service import managed_essay
 
     monkeypatch.setattr(managed_essay, "time", SimpleNamespace(time=count(100, 10).__next__))
-    if reason == "node_unverified":
+    if reason == "result_invalid":
         writer["essay"]["references"] = []
-    elif reason == "read_interrupted":
+    elif reason == "node_unverified":
         writer["transient"] = 5
-    elif reason == "submission_unknown":
-        writer["timeout"] = True
     else:
         writer["status"] = "failed"
     with managed() as client:
@@ -465,10 +476,8 @@ def test_cancellation_keeps_first_time_and_cause_after_restart(writer, admin, be
         cancelled = client.post(path, headers=beer).json()
         assert cancelled["cancel_requested_at"] > 0 and cancelled["previous_reason"] == reason
         assert not cancelled["retryable"]
-        if reason == "essay_failed":
-            assert cancelled["status"] == "cancelled"
-        else:
-            assert cancelled["status"] == "waiting" and cancelled["reason"] == "remote_cancel_unavailable"
+        assert cancelled["status"] == "cancelled"
+        assert (cancelled.get("reason") == "remote_cancel_unavailable") == (reason == "node_unverified")
     with managed() as client:
         assert client.post(path, headers=beer).json() == cancelled
         assert client.get(run["status_url"], headers=beer).json() == cancelled
@@ -486,10 +495,10 @@ def test_interrupted_status_retry_does_not_retry_failed_job(writer, admin, beer,
     writer.update(transient=5, status="failed")
     with managed() as client:
         run = start(client, admin, beer)
-        until(client, beer, run, lambda r: r.get("reason") == "read_interrupted")
-        assert client.post(run["status_url"] + "/retry", headers=beer, json={"attempt": 1}).status_code == 202
+        until(client, beer, run, lambda r: r.get("reason") == "node_unverified")
+        assert client.post(run["status_url"] + "/recheck", headers=beer).status_code == 202
         state = until(client, beer, run, lambda r: r["status"] in ("succeeded", "failed"))
-        assert state.get("reason") == "essay_failed" and state["attempt"] == 2
+        assert state.get("reason") == "essay_failed" and state["attempt"] == 1
         assert len(writer["writes"]) == 1
 
 
@@ -505,7 +514,7 @@ def test_result_requires_same_brew_and_active_run(writer, admin, beer, cancel):
             assert client.post(run["status_url"] + "/cancel", headers=beer).status_code == 202
             writer["block_status"] = False
             time.sleep(.4)
-        state = until(client, beer, run, lambda r: r["status"] in ("waiting", "succeeded"))
+        state = until(client, beer, run, lambda r: r["status"] in ("waiting", "cancelled", "succeeded"))
         assert writer["reads"] == ["/v1/jobs/essay1"]
         assert state["reason"] == ("remote_cancel_unavailable" if cancel else "node_unverified")
         assert not client.get("/v1/deliveries", headers=beer).json()["deliveries"]

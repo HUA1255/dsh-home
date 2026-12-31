@@ -40,6 +40,7 @@ AUTH = bearer(KEY)
 
 @pytest.fixture(autouse=True)
 def isolate_storage(monkeypatch):
+    monkeypatch.setattr("home_service.article.RESEND_DELAY", 0)
     for key in ("WEBDAV_URL", "WEBDAV_USER", "WEBDAV_PASSWORD", "WEBDAV_ROOT",
                 "ORIGINALS_DIR"):
         monkeypatch.delenv("HOME_" + key, raising=False)

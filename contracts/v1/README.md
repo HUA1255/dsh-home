@@ -18,8 +18,8 @@ python3 -m unittest tests.test_managed_contract -v
 | [catalog.json](catalog.json) | home 同路径返回当前应用目录。Beer 可执行会议纪要，命中同身份缓存返回 304。另一应用带相同 ETag 仍得空目录。暂停后 ETag 改变，旧动作失效。 |
 | [pairing.json](pairing.json) | 按 `scenarios` 引用的顺序重放 `exchanges`。核对码不能代替申请证明，普通应用不能批准，拒绝、到期、重复领取均不签发。撤销后拒绝旧凭证访问。 |
 | [run.json](run.json) | 从计划、上传到提交、查询、下载和确认。每个对象是一对请求和响应。重放、冲突、受理未知和权限错误按下述分支单独验证。 |
-| [nas.json](nas.json) | 启用[录音归档](../../deploy/nas.md)后，两种操作的目录 `data_use`、计划 `disclosures` 以及 `POST /v1/files` 归档失败的 503 响应。字段节选由[归档测试](../../tests/test_nas.py)核对。 |
-| [operations.json](operations.json) | [视频转写](../../deploy/video.md)和[独立摘要](../../deploy/summary.md)的目录声明，由对应测试核对。 |
+| [nas.json](nas.json) | 启用[录音归档](../../docs/archive/nas.md)后，两种操作的目录 `data_use`、计划 `disclosures` 以及 `POST /v1/files` 归档失败的 503 响应。字段节选由[归档测试](../../tests/test_nas.py)核对。 |
+| [operations.json](operations.json) | [视频转写](../../docs/archive/video.md)和[独立摘要](../../docs/archive/summary.md)的目录声明，由对应测试核对。 |
 | [history.json](history.json) | [只读历史](../../deploy/upgrade.md#只读历史)的列表和详情响应。访问须持已配对设备的有效会话。使用[历史测试](../../tests/test_history.py)核对合成旧库、本地文件和 WebDAV。 |
 
 ## 兼容与恢复
@@ -34,4 +34,4 @@ python3 -m unittest tests.test_managed_contract -v
 
 运行请求号以服务端验证的设备和应用为准。并发同号只受理一次，参数相同返回原运行，参数改变报 409。通过 `GET /v1/runs?request_id=…` 只查该安装自己的运行。旧链接提交表原样保留，不参与托管查询和写入。旧接口不再提供请求号查询，也不能用旧密钥访问托管任务。
 
-实际调用见[原样收件](../../deploy/inbox.md)、[录音原件归档](../../deploy/nas.md)和[交付](../../deploy/delivery.md)。录音归档的数据去向需随部署配置核对。离线运行样例只用于验证协议，不代表当前实例开放的功能。
+实际调用见[原样收件](../../docs/archive/inbox.md)、[录音原件归档](../../docs/archive/nas.md)和[交付](../../docs/archive/delivery.md)。录音归档的数据去向需随部署配置核对。离线运行样例只用于验证协议，不代表当前实例开放的功能。

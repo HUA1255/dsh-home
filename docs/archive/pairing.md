@@ -1,6 +1,6 @@
 # 设备配对与撤销
 
-本文接续[独立 HTTPS 入口和本机管理员初始化](identity.md)。仅 `home_service.identity:create_managed_app` 提供配对接口。不接受旧共享密钥。先完成身份升级并备份 SQLite，托管进程启动时在同一库中幂等增建 `home_pairings`、`home_installations`、`home_revocations` 和 `home_pairing_audit`，不改旧业务表。按[SQLite 写事务](https://sqlite.org/lang_transaction.html)在核验和变更状态前取得写锁。管理批准、拒绝、撤销在事务内再次核验管理员。高熵凭据仅存摘要。
+本文接续[独立 HTTPS 入口和本机管理员初始化](../../deploy/identity.md)。仅 `home_service.identity:create_managed_app` 提供配对接口。不接受旧共享密钥。先完成身份升级并备份 SQLite，托管进程启动时在同一库中幂等增建 `home_pairings`、`home_installations`、`home_revocations` 和 `home_pairing_audit`，不改旧业务表。按[SQLite 写事务](https://sqlite.org/lang_transaction.html)在核验和变更状态前取得写锁。管理批准、拒绝、撤销在事务内再次核验管理员。高熵凭据仅存摘要。
 
 ## 管理员操作
 
@@ -22,7 +22,7 @@ FROM home_pairing_audit ORDER BY event_id DESC LIMIT 100;
 
 ## 接口与兼容
 
-[离线样例](../contracts/v1/pairing.json)的 `as` 表示身份代号。实际调用用单个 `Authorization: Bearer <凭据>` 头，申请时不带凭据。申请和批准只接受单个 `Content-Type: application/json` 请求头，重复时返回 415，正文上限 4096 字节。应用和目标标识符合 `[A-Za-z0-9][A-Za-z0-9._-]{0,63}`，目标最多 16 个且不能重复。设备名为 1 至 80 个可打印字符，不允许全空白或包含保留串 `home~`。
+[离线样例](../../contracts/v1/pairing.json)的 `as` 表示身份代号。实际调用用单个 `Authorization: Bearer <凭据>` 头，申请时不带凭据。申请和批准只接受单个 `Content-Type: application/json` 请求头，重复时返回 415，正文上限 4096 字节。应用和目标标识符合 `[A-Za-z0-9][A-Za-z0-9._-]{0,63}`，目标最多 16 个且不能重复。设备名为 1 至 80 个可打印字符，不允许全空白或包含保留串 `home~`。
 
 申请中的应用、设备名、请求目标，审批中的应用、收件目标，都禁止包含凭据。误填返回 400，不写入公开字段，不指明命中项。检查覆盖当前管理员、启动时配置的节点、任一设备的申请证明和会话凭证。新签发的 `proof`、`session` 使用 [Bearer 语法允许的字符](https://www.rfc-editor.org/rfc/rfc6750.html#section-2.1)加上 `home~` 前缀。客户端应把凭据作为不透明字符串原样传递。
 
@@ -51,7 +51,7 @@ FROM home_pairing_audit ORDER BY event_id DESC LIMIT 100;
 
 在仓库根目录执行 `uv run --frozen pytest -q tests/test_pairing.py tests/test_managed_contract.py tests/test_identities.py tests/test_managed_app.py` 和 `uv run --frozen pytest`。本地模拟和离线样例不证明部署有效。
 
-上线前核验[身份入口的部署与回退条件](identity.md)。用临时设备按申请、等待、批准、领取、身份读取、撤销、旧凭证被拒绝的顺序实测。另测拒绝、过期、重复领取、旧端口无监听、旧密钥无法读取历史。只留状态码和脱敏结论。
+上线前核验[身份入口的部署与回退条件](../../deploy/identity.md)。用临时设备按申请、等待、批准、领取、身份读取、撤销、旧凭证被拒绝的顺序实测。另测拒绝、过期、重复领取、旧端口无监听、旧密钥无法读取历史。只留状态码和脱敏结论。
 
 **紧急回退**时若入口不可信或无法撤销，先隔离托管入口。只在可信环境下复核待领取申请和设备授权。恢复对外访问前完成下述核对和撤销。始终保留数据库、运行归属和原件，不用旧备份覆盖。
 
@@ -60,4 +60,4 @@ FROM home_pairing_audit ORDER BY event_id DESC LIMIT 100;
 1. 所有管理员停止批准配对，确认在途审批都已结束。没有单独停止申请的开关，新申请保持待审或拒绝即可。
 2. 刷新配对列表，等所有已批准申请被领取或到期。有效期从申请时算起共 300 秒。无法判断时从最后一次审批结束起等满 300 秒并重新核对。
 3. 再次读取设备列表，逐一撤销本批全部设备，包含等待期间新领取的设备。刷新确认均已撤销、没有已批准待领取项，核对待处理运行。若仍有待领取项，返回上一步。
-4. 完成[节点连接回退](catalog.md)后，按[身份文档](identity.md)核对并关闭托管转发、停用独立进程，再切回原版本。
+4. 完成[节点连接回退](catalog.md)后，按[身份文档](../../deploy/identity.md)核对并关闭托管转发、停用独立进程，再切回原版本。

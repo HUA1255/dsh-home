@@ -34,6 +34,7 @@ class Voice:
             "srt": ("application/x-subrip; charset=utf-8", "1\n00:00:00,000 --> 00:00:01,000\nhello\n"),
         }
         self.block = self.timeout = None
+        self.accepted = False
         self.admin = False
         self.paused = False
         self.status = "running"
@@ -52,6 +53,10 @@ class Voice:
         assert request.url.host == "127.0.0.1"
         assert request.headers.get("authorization") == self.authorization
         path = request.url.path
+        if path == "/v1/jobs" and request.method == "GET":
+            self.calls.append("list")
+            items = [{"id": "job-42", "source": self.source, "options": {"prefer": "asr"}}] if self.accepted else []
+            return httpx.Response(200, json={"items": items, "total": len(items)})
         self.calls.append(path)
         if path == self.unavailable:
             self.unavailable_at.append(time.time())
@@ -236,18 +241,17 @@ def test_resume_known_job_after_pause_and_restart_and_store_outputs_without_brew
         assert voice.calls.count("/v1/files") == voice.calls.count("/v1/jobs") == 1
 
 
-@pytest.mark.parametrize("blocked", ["/v1/files", "/v1/jobs"])
-def test_crash_without_remote_id_never_resubmits(voice, admin, beer, blocked):
+@pytest.mark.parametrize("blocked,accepted", [("/v1/files", False), ("/v1/jobs", False), ("/v1/jobs", True)])
+def test_crash_during_submission_continues_after_restart(voice, admin, beer, blocked, accepted):
     voice.block = blocked
     with managed() as client:
         run = submit(client, beer, prepare(client, admin, beer)).json()
         until(client, beer, run, lambda _: blocked in voice.calls)
-    voice.block = None
+    voice.block, voice.accepted, voice.status = None, accepted, "succeeded"
     with managed() as restarted:
-        unknown = until(restarted, beer, run, lambda r: r["status"] == "waiting")
-        assert unknown["reason"] == "submission_unknown" and not unknown["retryable"]
-        assert restarted.post(run["status_url"] + "/retry", headers=beer, json={"attempt": 1}).status_code == 409
-        assert voice.calls.count(blocked) == 1
+        until(restarted, beer, run, lambda r: r["status"] == "succeeded")
+        assert voice.calls.count("/v1/files") == (2 if blocked == "/v1/files" else 1)
+        assert voice.calls.count("/v1/jobs") == (2 if blocked == "/v1/jobs" and not accepted else 1)
 
 
 def test_retry_failed_attempt_only_once_and_only_by_owner_until_revoked(voice, admin, beer, identities):
@@ -288,10 +292,7 @@ def test_cancellation_stops_next_step_without_admin_or_claiming_remote_success(
         result = client.post(url, headers=beer).json()
         voice.block = None
         assert result["cancel_requested_at"]
-        if blocked == "/v1/files":
-            assert result["status"] == "cancelled" and result["reason"] == "upload_may_have_completed"
-        else:
-            assert result["status"] == "waiting" and result["reason"] == "remote_cancel_unavailable"
+        assert result["status"] == "cancelled" and result["reason"] == "remote_cancel_unavailable"
         time.sleep(.3)
         assert client.post(url, headers=beer).json() == result
         assert client.get(run["status_url"], headers=beer).json() == result
@@ -352,31 +353,18 @@ def test_invalid_device_grant_prevents_upload(voice, admin, beer, identities, ta
                 break
             assert time.monotonic() < deadline, entry
             time.sleep(.03)
-        assert entry["status"] == "waiting" and entry["reason"] == "approval_required"
+        assert entry["status"] == "waiting" and entry["reason"] == "node_unverified"
         assert "/v1/files" not in voice.calls and "/v1/jobs" not in voice.calls
 
 
-def test_drain_during_upload_stops_before_create_even_after_reapproval(voice, admin, beer):
-    voice.block = "/v1/files"
+@pytest.mark.parametrize("accepted", [False, True])
+def test_lost_submission_reply_uploads_once(voice, admin, beer, accepted):
+    voice.timeout, voice.accepted, voice.status = "/v1/jobs", accepted, "succeeded"
     with managed() as client:
         run = submit(client, beer, prepare(client, admin, beer)).json()
-        until(client, beer, run, lambda _: "/v1/files" in voice.calls)
-        change(client, admin, "drain", 4)
-        change(client, admin, "approve", 5)
-        voice.block = None
-        result = until(client, beer, run, lambda r: r["status"] == "waiting")
-        assert result["reason"] == "approval_required" and "/v1/jobs" not in voice.calls
-
-
-def test_lost_submission_reply_stays_unknown_and_does_not_retry(voice, admin, beer):
-    voice.timeout = "/v1/jobs"
-    with managed() as client:
-        form = prepare(client, admin, beer)
-        run = submit(client, beer, form).json()
-        until(client, beer, run, lambda r: r.get("reason") == "submission_unknown")
-    with managed() as restarted:
-        assert submit(restarted, beer, form).json()["reason"] == "submission_unknown"
-        assert voice.calls.count("/v1/files") == voice.calls.count("/v1/jobs") == 1
+        until(client, beer, run, lambda r: r["status"] == "succeeded")
+        assert voice.calls.count("/v1/files") == 1
+        assert voice.calls.count("/v1/jobs") == (1 if accepted else 2)
 
 
 def test_changed_instance_does_not_continue_an_already_known_job(voice, admin, beer):
@@ -464,7 +452,7 @@ def test_dispatch_requires_paired_target_and_live_check_after_upload(
         voice.block = None
         result = until(client, beer, run, lambda r: r["status"] in ("succeeded", "waiting"))
         if during_upload == "pause":
-            assert result["reason"] == "approval_required" and "/v1/jobs" not in voice.calls
+            assert result["reason"] == "node_unverified" and "/v1/jobs" not in voice.calls
         else:
             assert result["status"] == "succeeded"
             assert voice.calls.count("/v1/files") == voice.calls.count("/v1/jobs") == 1
@@ -520,8 +508,8 @@ def test_malformed_remote_job_is_not_a_verified_failure(voice, admin, beer, fiel
     with managed() as client:
         run = submit(client, beer, prepare(client, admin, beer)).json()
         result = until(client, beer, run, lambda r: r["status"] not in ("queued", "running"))
-        assert result["status"] == "waiting" and result["reason"] == "node_unverified"
-        assert not result["retryable"]
+        assert result["status"] == "failed" and result["reason"] == "result_invalid"
+        assert result["retryable"]
 
 
 def test_no_segments_cannot_deliver_title_only_even_with_task_text(voice, admin, beer):
@@ -530,29 +518,15 @@ def test_no_segments_cannot_deliver_title_only_even_with_task_text(voice, admin,
     voice.exports["md"] = ("text/markdown", "# audio\n")
     with managed() as client:
         run = submit(client, beer, prepare(client, admin, beer)).json()
-        result = until(client, beer, run, lambda r: r["status"] in ("succeeded", "waiting"))
-        assert result["status"] == "waiting" and result["reason"] == "node_unverified"
-
-
-@pytest.mark.parametrize("segments", [
-    [],
-    [{"id": 1, "start": 0.0, "end": 1.0, "text": "  "}],
-    [{"id": 1, "start": 0.0, "end": 1.0, "text": "different"}],
-])
-def test_paragraphs_require_consistent_segments(voice, admin, beer, segments):
-    voice.status = "succeeded"
-    voice.result["segments"] = segments
-    with managed() as client:
-        run = submit(client, beer, prepare(client, admin, beer)).json()
-        result = until(client, beer, run, lambda r: r["status"] in ("succeeded", "waiting"))
-        assert result["status"] == "waiting" and result["reason"] == "node_unverified"
+        result = until(client, beer, run, lambda r: r["status"] in ("succeeded", "failed"))
+        assert result["status"] == "failed" and result["reason"] == "result_invalid"
 
 
 @pytest.mark.parametrize("task_text, expected", [
     ("测试 Beer。Hello, world!", "succeeded"),
-    ("测试 Beer。Hello, wrong!", "waiting"),
+    ("测试 Beer。Hello, wrong!", "succeeded"),
 ])
-def test_all_exported_paragraphs_must_match_task_text(voice, admin, beer, task_text, expected):
+def test_wording_differences_between_outputs_are_accepted(voice, admin, beer, task_text, expected):
     voice.status = "succeeded"
     voice.result.update(
         text=task_text,
@@ -576,31 +550,20 @@ def test_all_exported_paragraphs_must_match_task_text(voice, admin, beer, task_t
         run = submit(client, beer, prepare(client, admin, beer)).json()
         result = until(client, beer, run, lambda r: r["status"] in ("succeeded", "waiting"))
         assert result["status"] == expected
-        if expected == "succeeded":
-            assert not result.get("missing")
-        else:
-            assert result["reason"] == "node_unverified"
+        assert not result.get("missing")
 
 
-@pytest.mark.parametrize("fmt, media_type, content", [
-    ("md", "text/markdown", "# hello\n"),
-    ("md", "text/markdown", "# audio\n\n## `00:00:00` hello\n\n  \n"),
-    ("md", "text/markdown", "# audio\n\n## `00:00:00`\n\nhello world\n"),
-    ("md", "text/html", "# audio\n\n## `00:00:00`\n\nhello\n"),
-    ("md", "text/markdown", "<html>gateway error</html>"),
-    ("md", "application/json", '{"error":"offline"}'),
-    ("srt", "application/x-subrip", "1\n00:00:00,000 --> 00:00:01,000\ndifferent\n"),
-    ("srt", "application/json", "1\n00:00:00,000 --> 00:00:01,000\nhello\n"),
-    ("srt", "application/x-subrip", '{"error":"offline"}'),
+@pytest.mark.parametrize("fmt, content", [
+    ("md", "# hello\n"), ("md", "<html>gateway error</html>"), ("md", '{"error":"offline"}'), ("srt", "\n"),
 ])
-def test_export_requires_matching_type_and_format(voice, admin, beer, fmt, media_type, content):
+def test_empty_export_is_reported(voice, admin, beer, fmt, content):
     voice.status = "succeeded"
-    voice.exports[fmt] = (media_type, content)
+    voice.exports[fmt] = (voice.exports[fmt][0], content)
     with managed() as client:
         run = submit(client, beer, prepare(client, admin, beer)).json()
-        result = until(client, beer, run, lambda r: r["status"] in ("succeeded", "waiting"))
+        result = until(client, beer, run, lambda r: r["status"] in ("succeeded", "failed"))
         if fmt == "md":
-            assert result["status"] == "waiting" and result["reason"] == "node_unverified"
+            assert result["reason"] == "result_invalid" and result["retryable"]
         else:
             assert result["status"] == "succeeded" and result["missing"] == ["subtitles.srt"]
 

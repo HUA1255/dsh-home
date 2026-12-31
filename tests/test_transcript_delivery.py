@@ -82,7 +82,6 @@ def test_admin_can_trace_attempts_cancellation_receipts_and_expiry_without_priva
         assert not entry.get("cancel_requested_at")
         [delivery] = entry["deliveries"]
         assert delivery["status"] == "pending"
-        assert delivery["expires_at"] == now + 7 * 86400
         manifest = result(client, beer, run).json()
         assert ack(client, beer, manifest).status_code == 200
         assert report(client)["deliveries"][0]["status"] == "acknowledged"
@@ -204,10 +203,11 @@ def test_only_enabled_separate_verified_destination_and_authorized_device_may_no
             voice.block = None
         else:
             run = finished(client, admin, beer)
-        assert notification(client, admin) == {"ok": "accepted", "off": "disabled"}.get(mode, "blocked")
+        assert notification(client, admin) == {"ok": "accepted", "reapproved": "accepted", "off": "disabled"}.get(
+            mode, "blocked")
         if mode != "revoked":
             assert result(client, beer, run).status_code == 200
-        assert len(requests) == (1 if mode == "ok" else 0)
+        assert len(requests) == (1 if mode in ("ok", "reapproved") else 0)
         assert voice.calls.count("/v1/jobs") == 1
 
 
@@ -261,10 +261,9 @@ def test_uncertain_mail_is_not_sent_twice(voice, admin, beer, monkeypatch, lost)
     assert len(requests) == voice.calls.count("/v1/jobs") == 1
 
 
-def test_upgrade_recovers_h06_success_without_extending_deadline_or_resending(voice, admin, beer, identities,
+def test_upgrade_recovers_h06_success_without_resending(voice, admin, beer, identities,
                                                                            monkeypatch):
     import time
-    from datetime import datetime
 
     now = int(time.time())
     monkeypatch.setattr(time, "time", lambda: now)
@@ -288,33 +287,10 @@ def test_upgrade_recovers_h06_success_without_extending_deadline_or_resending(vo
         [item] = listed(client, beer)
         manifest = claim(client, beer, item).json()
         assert manifest == result(client, beer, run).json()
-        assert datetime.fromisoformat(manifest["expires_at"]).timestamp() == now - 300 + 7 * 86400
+        assert manifest["expires_at"] == "9999-12-31T23:59:59Z"
         assert client.get(content(manifest), headers=beer).text == voice.exports["md"][1]
         assert notification(client, admin) == "disabled"
         assert not requests and voice.calls.count("/v1/jobs") == 1
-
-
-def test_expiry_without_polling_does_not_delete_only_copy(voice, admin, monkeypatch, tmp_path):
-    import time
-    from .test_pairing import approved, exchange
-
-    now = int(time.time())
-    monkeypatch.setattr(time, "time", lambda: now)
-    voice.status = "succeeded"
-    with managed() as client:
-        pair = exchange(client, approved(client, bearer(admin))).json()
-        owner = bearer(pair["session"])
-        run = finished(client, admin, owner)
-        manifest = result(client, owner, run).json()
-    now += 7 * 86400
-    with managed() as client:
-        [record] = client.get("/admin/v1/runs", headers=bearer(admin)).json()["runs"]
-        assert record["deliveries"][0]["status"] == "expired"
-        assert listed(client, owner)[0]["status"] == "expired"
-        assert ack(client, owner, manifest).status_code == 410
-        assert result(client, owner, run).status_code == 410
-        assert client.get(content(manifest), headers=owner).status_code == 410
-        assert (tmp_path / "home.sqlite3.inbox" / manifest["source"]["file_id"]).read_bytes() == b"original"
 
 
 def test_failed_transcription_is_never_delivered_as_an_inbox_original(voice, admin, beer, identities):

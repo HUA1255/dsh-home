@@ -4,7 +4,7 @@
 
 ## 启用
 
-核准 Brew 的 `text.summarize` 后，已配对设备即可使用，不需要单独授权。型号变化时须重新核准。
+核准 Brew 的 `text.summarize` 后，已配对设备即可使用，不需要单独授权。节点换模型后直接使用新型号。
 
 ## 设备调用
 
@@ -24,7 +24,7 @@
    ```
 
 3. 确认后按[原样收件](inbox.md)上传文件，再用返回的 `file_id` 提交运行。材料格式不符时，上传返回 422 `INVALID_MATERIAL`。
-4. 步骤固定为 `summary`。`failed` 且 `retryable=true` 时可重试原任务。节点拒绝型号时进入 `waiting/approval_required`。
+4. 步骤固定为 `summary`。`failed` 且 `retryable=true` 时可重试原任务。其他情况见[出错后的处理](delivery.md#出错后的处理)。
 
 成果只有 `summary.md`。清单 `source` 为 `{"kind":"material.bundle","file_id":"…","type":"视频"}`，`type` 是节点实际使用的类型。客户端按 `file_id` 或 `run_id` 关联原素材。材料文件不归档到 NAS，按收件目录的策略保留。
 

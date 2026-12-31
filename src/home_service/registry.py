@@ -14,6 +14,14 @@ class TemporaryRead(Unverified):
     pass
 
 
+class NodeUnready(Unverified):
+    """节点此刻不能用：离线、未就绪或拒绝访问。任务保留原进度，恢复后自动继续。"""
+
+
+class DestinationChanged(Unverified):
+    """节点已换模型，本次没有执行。按节点当前的型号重新提交。"""
+
+
 def check_read(response):
     if response.status_code in (408, 429, 500, 502, 503, 504):
         raise TemporaryRead
@@ -129,20 +137,12 @@ def safe_destination(key, value):
 
 
 def filter_destinations(snapshot):
-    # 历史快照和冲突候选也会出现在审核页。仅保留完整、无歧义的一组目的地。
-    for source in (snapshot, snapshot.get("candidate", {})):
-        for cap in source.get("capabilities", []):
-            for item in (cap, cap.get("previous", {})):
-                keys = MODEL_HEADERS.get(item.get("id"), {})
-                if not all(safe_destination(k, item.get(k)) for k in keys):
-                    for k in keys:
-                        item.pop(k, None)
-
-
-def unchanged(old, new):
-    # 模型是运行时配置，不属于清单静态修订号。切换型号仍须重新审核。
-    return old["version"] == new["version"] and all(
-        old.get(k) == new.get(k) for k in MODEL_HEADERS.get(old["id"], {}))
+    # 历史快照也会出现在审核页。仅保留完整、无歧义的一组目的地。
+    for cap in snapshot.get("capabilities", []):
+        keys = MODEL_HEADERS.get(cap.get("id"), {})
+        if not all(safe_destination(k, cap.get(k)) for k in keys):
+            for k in keys:
+                cap.pop(k, None)
 
 
 def _names(items):
@@ -245,45 +245,35 @@ def publish(current):
         current["_manifest"] = selected
 
 
-def anomaly(current, snapshot):
-    if "manifest_revision" not in current:
-        return None
-    if snapshot["manifest_revision"] < current["manifest_revision"]:
-        return "revision_rollback"
-    if snapshot["manifest_revision"] == current["manifest_revision"]:
-        def versions(data):
-            return data["product_version"], {c["id"]: c["version"] for c in data["capabilities"]}
-        if versions(current) != versions(snapshot):
-            return "revision_reused"
-
-
 def loses_capability_or_readiness(current, snapshot):
     latest = {c["id"]: c for c in snapshot["capabilities"]}
     for old in current.get("capabilities", []):
         if not old["supported"]:
             continue
         new = latest.get(old["id"])
-        if (not new or not new["supported"] or not unchanged(old, new)
-                or (old["ready"] and not new["ready"])):
+        if not new or not new["supported"] or (old["ready"] and not new["ready"]):
             return True
     return False
 
 
 def observe(current, snapshot):
-    conflict = current.get("conflict") or anomaly(current, snapshot)
-    if conflict:
-        current.update(conflict=conflict, candidate=snapshot)
-        current.pop("_manifest", None)
-        return "failed"
+    """已批准的节点升级、换模型或新增能力后自动沿用。管理员撤下的单项保持撤下。"""
     previous = {c["id"]: c for c in current.get("capabilities", [])}
+    withdrawn = {name for name, cap in previous.items() if cap["approval"] == "withdrawn"}
+    withdrawn |= set(current.get("_withdrawn", []))
+    current["_withdrawn"] = sorted(withdrawn)
     for cap in snapshot["capabilities"]:
         old = previous.get(cap["id"])
-        if old and cap["supported"] and unchanged(old, cap):
-            cap["approval"] = old["approval"]
-            if "previous" in old:
-                cap["previous"] = old["previous"]
+        if cap["id"] in withdrawn:
+            cap["approval"] = "withdrawn"
+        elif current["state"] in ("approved", "paused", "draining") and cap["supported"] and (
+                not old or not old["supported"] or "previous" in old or old["approval"] == "approved"):
+            cap["approval"] = "approved"
         elif old:
-            cap["previous"] = {k: v for k, v in old.items() if k != "previous"}
+            cap["approval"] = old["approval"]
+    # 旧版遇到版本倒退或内容变化会冻结节点，留下待确认的候选。
+    current.pop("conflict", None)
+    current.pop("candidate", None)
     names = {c["id"] for c in snapshot["capabilities"]}
     current["removed"] = sorted((set(previous) | set(current.get("removed", []))) - names)[:64]
     current.update(snapshot)
@@ -324,7 +314,7 @@ def review(current, name, action):
         if (action == "accept" and current["state"] == "approved" and current["health"] == "healthy"
                 and cap["supported"] and cap["approval"] != "approved"):
             cap["approval"] = "approved"
-            cap.pop("previous", None)
+            current["_withdrawn"] = [item for item in current.get("_withdrawn", []) if item != name]
         elif action == "withdraw" and cap["approval"] == "approved":
             cap["approval"] = "withdrawn"
         else:

@@ -1,6 +1,6 @@
 # 研究短文与内置模板管理
 
-独立[托管入口](identity.md)提供 `research.essay@1`。只使用原生 Brew 的一项短文能力，不授权独立搜索、网页采集或摘要。旧 `/essays` 入口和自动清理已停用，原表保留。托管调度器只处理新运行，不导入历史，不重新生成已有引用。
+独立[托管入口](../../deploy/identity.md)提供 `research.essay@1`。只使用原生 Brew 的一项短文能力，不授权独立搜索、网页采集或摘要。旧 `/essays` 入口和自动清理已停用，原表保留。托管调度器只处理新运行，不导入历史，不重新生成已有引用。
 
 ## 管理员接入
 
@@ -32,14 +32,14 @@
 
 1. 展示方向、避重标题、`disclosures`、目标、文件和保留策略。[Brew](https://github.com/HUA1255/brew/blob/a9f744f/brew/essay.py) 将方向、标题和网页材料送 OpenCode Go 的已批准型号，生成的检索词送 Tavily，并访问搜索结果的公开网站。未同意则停止。明确同意后在 300 秒内向 `POST /v1/plans/{plan_id}/confirm` 发送 `{"approved":true,"plan_digest":"<原值>"}`。
 2. 无文件上传。原请求加 `plan_id` 和唯一 `request_id` 提交到 `POST /v1/runs`。断线先按 `GET /v1/runs?request_id=…` 查原运行。同请求号同意图恢复原运行，改变参数冲突。
-3. 按 `poll_after_seconds` 查询 `GET /v1/runs/{run_id}`，步骤为 `essay`。只有 `failed` 且 `retryable=true` 才允许向 `POST /v1/runs/{run_id}/retry` 发送当前 `{"attempt":1}`。只有确认远端任务失败且可重试时才调用原号重跑。取消用空正文 `POST /v1/runs/{run_id}/cancel`。本地停止跟进，`cancel_requested_at` 记录首次取消时间（Unix 秒），有原故障时 `previous_reason` 保留该原因。重复取消返回首次记录。已派发但无法确认远端状态时显示 `waiting / remote_cancel_unavailable`，请在原节点核对。
-4. 成功后按[交付协议](delivery.md)取清单、下载、校验、落盘、复读和确认。来源为 `{"kind":"essay.prompt"}`。两个必需文件为 `essay.md`（UTF-8 的 text/markdown 原正文，含数字引用）和 `references.json`（application/json，含 `title` 和 `references`）。引用按正文首次出现顺序从 1 编号，保留 [Brew 原字段](https://github.com/HUA1255/brew/blob/a9f744f/brew/api/jobs.py) `n,title,url,site,author,published_at,accessed_at`，作者和发布日期可空。封存前检查完整 `references.json` 的 UTF-8 长度（最多 256 KiB，含标题和 JSON 结构），标题不得全为空白，网址须可解析为 HTTP 或 HTTPS，端口有效，且不含用户信息、空白、控制字符、尖括号或反斜杠。核验失败进入 `waiting / node_unverified`，不截断引用、不重写网址。仅将正文和引用当数据处理，保护本机手改，不执行其中的代码或自动打开链接。自封存起七天可领取，领取过期不表示删除唯一副本。
+3. 按 `poll_after_seconds` 查询 `GET /v1/runs/{run_id}`，步骤为 `essay`。只有 `failed` 且 `retryable=true` 才允许向 `POST /v1/runs/{run_id}/retry` 发送当前 `{"attempt":1}`。只有确认远端任务失败且可重试时才调用原号重跑。取消用空正文 `POST /v1/runs/{run_id}/cancel`。本地停止跟进，`cancel_requested_at` 记录首次取消时间（Unix 秒），有原故障时 `previous_reason` 保留该原因。重复取消返回首次记录。取消后状态为 `cancelled`，节点可能仍会做完，成果不再交付。
+4. 成功后按[交付协议](delivery.md)取清单、下载、校验、落盘、复读和确认。来源为 `{"kind":"essay.prompt"}`。两个必需文件为 `essay.md`（UTF-8 的 text/markdown 原正文，含数字引用）和 `references.json`（application/json，含 `title` 和 `references`）。引用按正文首次出现顺序从 1 编号，保留 [Brew 原字段](https://github.com/HUA1255/brew/blob/a9f744f/brew/api/jobs.py) `n,title,url,site,author,published_at,accessed_at`，作者和发布日期可空。封存前检查完整 `references.json` 的 UTF-8 长度（最多 256 KiB，含标题和 JSON 结构），标题不得全为空白，网址须可解析为 HTTP 或 HTTPS，端口有效，且不含用户信息、空白、控制字符、尖括号或反斜杠。核验失败为 `failed / result_invalid`，可以重试，不截断引用、不重写网址。仅将正文和引用当数据处理，保护本机手改，不执行其中的代码或自动打开链接。成果没有领取期限。
 
 ## 故障与验证
 
-- 每次向 Brew 写入前复核权限并在事务内持久化派单意图。创建和重试均使用审批快照中的两个头。412 或 `failed / DESTINATION_MISMATCH` 使仍匹配的能力审批失效，进入 `waiting / approval_required`。确认目的地后重新核准，旧运行不自动重发。
-- 请求可能送达但未可靠记录回执时，停在 `waiting / submission_unknown`，包括重试中断。先人工核对，不能凭旧失败状态补发。查状态和取结果前各自核对原实例和运行状态。实例或结果不符、无有效引用时停在 `waiting / node_unverified`，不发布部分交付。
-- 写入意图前的临时探测错误、原号读取的临时错误分别按 1、2、4、8 秒退避。仍失败时显示 `failed / probe_interrupted` 或 `failed / read_interrupted`。前者可手动重试派发前核验，后者手动重试仅续查原号。若续查发现原任务已失败且可重试，再次确认后才允许原号重跑。
+- 每次向 Brew 写入前复核权限并在事务内持久化派单意图。创建和重试均使用节点当前声明的两个头，换模型后不需要重新批准。
+- 断线、型号被拒和结果不可用见[出错后的处理](delivery.md#出错后的处理)。实例或结果不符、无有效引用时不发布部分交付。
+- 临时错误按 1、2、4、8 秒退避，仍失败时停在 `waiting / node_unverified`，节点恢复后自动继续。
 - 封存前核对正文和引用总字节数。空间不足或存储异常显示 `insufficient_storage` 或 `storage_unavailable`，从 5 秒开始退避，最长 300 秒。核对收件目录和数据库磁盘。恢复后重新读取原任务并一起封存正文和引用，不重新提交模型任务。
 - 在仓库根目录执行 `uv sync --frozen --offline` 及 `uv run --frozen --offline pytest -q tests/test_managed_essay.py tests/test_operations.py`，再运行全量隔离测试。上线须另用批准材料验证真实检索、正文、引用、目标回执和重复请求。只保留脱敏证据。
 - 回退优先撤回模板并检查在途运行。回退服务版本前核对原号并备份一致数据库，保留能识别新运行的读取入口。旧版不理解模板撤回、`home_essay_attempts` 和 `home_essay_cancellations`，不能让它在含新运行的库上继续派发。

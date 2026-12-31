@@ -30,7 +30,8 @@ def content(voice, monkeypatch):
                 voice.source["url"] = voice.refresh["video_url"]
                 voice.status = "succeeded"
                 voice.job_fields = {}
-            if hasattr(voice, "refresh") and voice.status == "succeeded" and request.url.path.startswith("/v1/jobs"):
+            if (request.url.path.startswith("/v1/jobs") and voice.status == "succeeded"
+                    and (hasattr(voice, "refresh") or getattr(voice, "recreated", False))):
                 if getattr(voice, "reuse_id", False):
                     return await voice.respond(request)
                 request.url = request.url.copy_with(path=request.url.path.replace("job-43", "job-42"))
@@ -196,7 +197,7 @@ def test_expired_direct_media_refreshes_only_same_work(content, voice, admin, be
     with managed() as client:
         run = start(client, admin, beer, X_URL)
         if changed:
-            assert finish(client, beer, run, "waiting")["reason"] == "node_unverified"
+            assert finish(client, beer, run, "failed")["reason"] == "result_invalid"
         else:
             manifest, files = finish(client, beer, run)
             assert "signature" not in str((manifest, files))
@@ -206,18 +207,14 @@ def test_expired_direct_media_refreshes_only_same_work(content, voice, admin, be
         assert sum(path == "/v1/resolve" for path, _ in content.calls) == 2
 
 
-def test_unknown_video_acceptance_never_reposts_on_restart(content, voice, admin, beer):
+@pytest.mark.parametrize("accepted", [False, True])
+def test_lost_video_reply_adopts_or_resends(content, voice, admin, beer, accepted):
     mixed_note(content, voice)
-    voice.timeout = "/v1/jobs"
+    voice.timeout, voice.accepted = "/v1/jobs", accepted
     with managed() as client:
-        run = start(client, admin, beer, X_URL)
-        status = finish(client, beer, run, "waiting")
-        assert status["reason"] == "submission_unknown" and status["branches"]["article"]["status"] == "succeeded"
-    with managed() as client:
-        assert finish(client, beer, run, "waiting") == status
-        request = dict(attempt=status["attempt"])
-        assert client.post(run["status_url"] + "/retry", headers=beer, json=request).status_code == 409
-        assert voice.calls.count("/v1/jobs") == 1
+        finish(client, beer, start(client, admin, beer, X_URL))
+        assert voice.calls.count("/v1/jobs") == (1 if accepted else 2)
+        assert sum(path == "/v1/jobs" for path, _ in content.calls) == 1
 
 
 def test_cancel_video_while_dispatching_does_not_publish(content, voice, admin, beer):
@@ -230,7 +227,7 @@ def test_cancel_video_while_dispatching_does_not_publish(content, voice, admin, 
         voice.block = None
         assert cancelled.is_success and cancelled.json()["reason"] == "remote_cancel_unavailable"
     with managed() as client:
-        status = finish(client, beer, run, "waiting")
+        status = finish(client, beer, run, "cancelled")
         assert status["cancel_requested_at"] and not status["retryable"]
         assert voice.calls.count("/v1/jobs") == 1
 
@@ -238,7 +235,7 @@ def test_cancel_video_while_dispatching_does_not_publish(content, voice, admin, 
 def test_transient_read_and_optional_subtitle_loss_keep_original_job(content, voice, admin, beer):
     video(content, voice)
     voice.errors["/v1/jobs/job-42/result"] = 503
-    voice.exports["srt"] = ("application/x-subrip", "wrong")
+    voice.exports["srt"] = ("application/x-subrip", " ")
     with managed() as client:
         manifest, files = finish(client, beer, start(client, admin, beer, X_URL))
         assert voice.calls.count("/v1/jobs") == 1
@@ -247,29 +244,40 @@ def test_transient_read_and_optional_subtitle_loss_keep_original_job(content, vo
         assert set(files) == {"source.json", "transcript.md"}
 
 
-@pytest.mark.parametrize("problem", [
-    "video_source", "article_source", "image_missing", "wrong_text", "title_leak", "result_id", "result_media",
-])
-def test_missing_or_conflicting_evidence_prevents_delivery(content, voice, admin, beer, problem):
+@pytest.mark.parametrize("problem", ["article_source", "result_id", "result_media", "md"])
+def test_unusable_result_fails_with_retry(content, voice, admin, beer, problem):
     mixed_note(content, voice)
-    if problem == "video_source":
-        voice.job_fields = dict(source=dict(voice.source, page_url=X_URL + "2"))
     if problem == "result_id":
         voice.conflict = dict(job_id="different")
     if problem == "result_media":
         voice.conflict = dict(source=dict(voice.source, url="https://video.twimg.com/wrong.mp4"))
     if problem == "article_source":
         content.collected["canonical_url"] = X_URL + "2"
-    if problem == "image_missing":
-        content.collected["files"] = []
-    if problem == "wrong_text":
-        voice.exports["md"] = ("text/markdown", "# title\n\nwrong")
-    if problem == "title_leak":
-        voice.exports["md"] = ("text/markdown", voice.exports["md"][1].replace("audio", voice.source["url"]))
+    if problem == "md":
+        voice.exports["md"] = ("text/markdown", "# title\n")
     with managed() as client:
         run = start(client, admin, beer, X_URL)
-        status = finish(client, beer, run, "waiting")
-        assert status["reason"] == "node_unverified" and "signature" not in str(status)
+        status = finish(client, beer, run, "failed")
+        assert status["reason"] == "result_invalid" and status["retryable"] and "signature" not in str(status)
+        voice.exports["md"] = ("text/markdown", "# title\n\nhello")
+        vars(voice).pop("conflict", None)
+        content.collected["canonical_url"] = content.resolved["canonical_url"]
+        # 重新采集和转写会得到新的任务号。
+        voice.recreated = True
+        content.job["id"] = content.album = "replacement"
+        for item in content.collected["files"]:
+            item["download_url"] = item["download_url"].replace("album", "replacement")
+        assert client.post(run["status_url"] + "/retry", headers=beer,
+                           json={"attempt": status["attempt"]}).status_code == 202
+        finish(client, beer, run)
+
+
+def test_temporary_media_address_is_removed_from_text(content, voice, admin, beer):
+    mixed_note(content, voice)
+    voice.exports["md"] = ("text/markdown", voice.exports["md"][1].replace("audio", voice.source["url"]))
+    with managed() as client:
+        _, files = finish(client, beer, start(client, admin, beer, X_URL))
+        assert b"twimg" not in files["transcript.md"] and b"hello" in files["transcript.md"]
 
 
 def xhs_mixed(content, voice):
@@ -279,38 +287,6 @@ def xhs_mixed(content, voice):
     content.collected = collect_result("mixed", files=()) | {"files": content.collected["files"]}
     voice.status = "succeeded"
     voice.source = dict(type="direct", platform="xiaohongshu", page_url=NOTE_URL, url=direct, title="周末散步", author="小林")
-
-
-@pytest.mark.parametrize("recovery", ["pending", "retry", "expired"])
-def test_legacy_xhs_mixed_without_selected_note_cannot_write_collect(
-        content, voice, identities, admin, beer, recovery):
-    xhs_mixed(content, voice)
-    if recovery == "expired":
-        content.errors["/v1/jobs/album/files/second/content"] = httpx.Response(404, json={"error_code": "FILE_NOT_FOUND"})
-    else:
-        content.job.update(status="failed", retryable=True)
-    with managed() as client:
-        run = start(client, admin, beer, NOTE_URL)
-        failed = finish(client, beer, run, "failed")
-        assert failed["branches"]["video"]["status"] == "succeeded"
-        assert failed["reason"] == ("collection_expired" if recovery == "expired" else "collect_failed")
-
-    # 合成旧库快照：早期解析不含 note_id，图文分支可能尚未派发。
-    with identities.transaction() as db:
-        db.execute("UPDATE home_article_runs SET resolved=json_remove(resolved,'$.note_id') WHERE run_id=?",
-                   (run["run_id"],))
-        if recovery == "pending":
-            db.execute("""UPDATE home_article_steps SET state='pending', job_id=NULL, reason=NULL, retryable=0
-                          WHERE run_id=? AND step='collect'""", (run["run_id"],))
-    content.calls.clear()
-    with managed() as client:
-        if recovery != "pending":
-            assert client.post(run["status_url"] + "/retry", headers=beer,
-                               json={"attempt": failed["attempt"]}).status_code == 202
-        state = finish(client, beer, run, "waiting")
-        assert state["branches"]["article"]["reason"] == "node_unverified"
-        assert not any(path == "/v1/jobs" or path.endswith("/retry") for path, _ in content.calls)
-        assert voice.calls.count("/v1/jobs") == 1
 
 
 def test_short_share_binds_resolved_note_and_does_not_expose_direct_media(content, voice, admin, beer):
@@ -324,15 +300,6 @@ def test_short_share_binds_resolved_note_and_does_not_expose_direct_media(conten
         assert source["image_count"] == 2 and "signature" not in str((manifest, files))
 
 
-def test_empty_mixed_album_cannot_claim_success(content, voice, admin, beer):
-    mixed_note(content, voice)
-    content.resolved["images"] = []
-    content.collected.update(files=[], images=[])
-    with managed() as client:
-        status = finish(client, beer, start(client, admin, beer, X_URL), "waiting")
-        assert status["reason"] == "node_unverified"
-
-
 def test_new_media_cannot_reuse_stale_job_number(content, voice, admin, beer):
     video(content, voice)
     voice.status = "failed"
@@ -341,8 +308,8 @@ def test_new_media_cannot_reuse_stale_job_number(content, voice, admin, beer):
     voice.reuse_id = True
     with managed() as client:
         run = start(client, admin, beer, X_URL)
-        status = finish(client, beer, run, "waiting")
-        assert not status["retryable"] and voice.calls.count("/v1/jobs") == 2
+        status = finish(client, beer, run, "failed")
+        assert status["reason"] == "result_invalid" and voice.calls.count("/v1/jobs") == 2
 
 
 def test_device_revocation_stops_video_before_job(content, voice, admin, beer):
@@ -359,37 +326,28 @@ def test_device_revocation_stops_video_before_job(content, voice, admin, beer):
         until(client, beer, run, lambda _: "/v1/health" in voice.calls)
         revoke(client, admin, beer)
         voice.block = None
-        assert stopped(client, admin, run)["reason"] == "approval_required"
+        assert stopped(client, admin, run)["reason"] == "node_unverified"
         assert "/v1/jobs" not in voice.calls
 
 
-@pytest.mark.parametrize("problem", [None, "job_id", "status", "source", "text", "segments", "paragraphs", "md", "srt", "title"])
-def test_only_verified_empty_speech_is_terminal_without_delivery(content, voice, admin, beer, problem):
+def test_silent_video_still_delivers_pictures_and_text(content, voice, admin, beer):
     mixed_note(content, voice)
     voice.result.update(text="", segments=[], paragraphs=[])
-    voice.exports["md"] = ("text/markdown", "# audio\n")
-    voice.exports["srt"] = ("application/x-subrip", "\n")
-    if problem in ("job_id", "status", "source"):
-        voice.conflict = {problem: {"page_url": X_URL} if problem == "source" else "different"}
-    elif problem in ("text", "segments", "paragraphs"):
-        voice.result[problem] = " " if problem == "text" else [{"text": "unexpected"}]
-    elif problem == "title":
-        voice.exports["md"] = ("text/markdown", "# " + voice.source["url"] + "\n")
-    elif problem:
-        voice.exports[problem] = (voice.exports[problem][0], "# audio\n\nunexpected\n")
-    expected = "waiting" if problem else "failed"
     with managed() as client:
         run = start(client, admin, beer, X_URL)
-        status = finish(client, beer, run, expected)
-        assert status["reason"] == ("node_unverified" if problem else "no_speech")
-        assert not status["retryable"] and status["branches"]["article"]["status"] == "succeeded"
-        assert status["branches"]["video"]["reason"] == status["reason"]
-        assert client.post(run["status_url"] + "/retry", headers=beer,
-                           json={"attempt": status["attempt"]}).status_code == 409
+        manifest, files = finish(client, beer, run)
+        assert manifest["missing"] == ["transcript.md", "subtitles.srt"]
+        assert set(files) == {"source.json", "article.md", "image-0001.png"}
+        video = client.get(run["status_url"], headers=beer).json()["branches"]["video"]
+        assert video["status"] == "succeeded" and video["reason"] == "no_speech"
+
+
+def test_silent_video_alone_is_a_failure(content, voice, admin, beer):
+    video(content, voice)
+    voice.result.update(text="", segments=[], paragraphs=[])
     with managed() as client:
-        assert finish(client, beer, run, expected) == status
-        assert voice.calls.count("/v1/jobs") == 1
-        assert sum(path == "/v1/jobs" for path, _ in content.calls) == 1
+        status = finish(client, beer, start(client, admin, beer, X_URL), "failed")
+        assert status["reason"] == "no_speech" and not status["retryable"]
 
 
 @pytest.mark.parametrize("branch", ["video", "article"])
@@ -407,13 +365,13 @@ def test_cancel_interrupted_branch_keeps_other_result_and_waits(content, voice, 
     monkeypatch.setattr(mixed if branch == "video" else article, "time", SimpleNamespace(time=count(100, 10).__next__))
     with managed() as client:
         run = start(client, admin, beer, X_URL)
-        failed = finish(client, beer, run, "failed")
-        assert failed["branches"][branch]["reason"] == "read_interrupted"
+        failed = finish(client, beer, run, "waiting")
+        assert failed["branches"][branch]["reason"] == "node_unverified"
         cancelled = client.post(run["status_url"] + "/cancel", headers=beer).json()
-        assert cancelled["status"] == "waiting" and cancelled["reason"] == "remote_cancel_unavailable"
+        assert cancelled["status"] == "cancelled" and cancelled["reason"] == "remote_cancel_unavailable"
         assert "succeeded" in {b["status"] for b in cancelled["branches"].values()}
     with managed() as client:
-        assert finish(client, beer, run, "waiting") == cancelled
+        assert finish(client, beer, run, "cancelled") == cancelled
         assert client.post(run["status_url"] + "/retry", headers=beer,
                            json={"attempt": failed["attempt"]}).status_code == 409
         assert voice.calls.count("/v1/jobs") == 1
@@ -435,7 +393,7 @@ def test_refresh_site_refusal_is_distinct_from_business_denial(content, voice, a
         restricted = code == "X_PROTECTED"
         status = finish(client, beer, run, "failed" if restricted else "waiting")
         assert status["step"] == "refresh" and not status["retryable"]
-        assert status["reason"] == ("site_restricted" if restricted else "approval_required")
+        assert status["reason"] == ("site_restricted" if restricted else "node_unverified")
         assert any(op["id"] == NAME for op in business(client, beer)) == restricted
         assert voice.calls.count("/v1/jobs") == 1
 
@@ -506,10 +464,9 @@ def test_full_disk_at_join_restarts_from_both_local_copies(content, voice, admin
 
 
 @pytest.mark.parametrize("refresh", [False, True])
-@pytest.mark.parametrize("note", [{}, {"note_id": "68a1b2c3d4e5f60718293a4c"}])
-def test_xhs_video_requires_selected_note_id_on_every_resolution(content, voice, admin, beer, refresh, note):
+def test_xhs_video_of_another_note_is_refused_on_every_resolution(content, voice, admin, beer, refresh):
     direct = "https://sns-video-bd.xhscdn.com/clip.mov"
-    content.resolved = resolve_reply("video", video_url=direct, **note)
+    content.resolved = resolve_reply("video", video_url=direct, note_id="68a1b2c3d4e5f60718293a4c")
     voice.status = "succeeded"
     voice.source = dict(type="direct", platform="xiaohongshu", page_url=NOTE_URL, url=direct,
                         title="周末散步", author="小林")
@@ -520,8 +477,7 @@ def test_xhs_video_requires_selected_note_id_on_every_resolution(content, voice,
         voice.job_fields = {"error_code": "DOWNLOAD_TIMEOUT"}
     with managed() as client:
         run = start(client, admin, beer, NOTE_URL)
-        state = finish(client, beer, run, "waiting")
-        assert state["reason"] == "node_unverified"
+        assert finish(client, beer, run, "failed")["reason"] == "result_invalid"
         assert voice.calls.count("/v1/jobs") == int(refresh)
 
 

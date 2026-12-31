@@ -98,6 +98,16 @@ class VideoJob(managed_job.NodeJob):
         if source["type"] != "url" or source["url"] != url or source["platform"] != platform(url):
             raise Unverified
 
+    async def adopt(self, inbox, row, client):
+        request = self.request(inbox, row)
+
+        def matches(job):
+            prefer = (job.get("options") or {}).get("prefer")
+            return (job["source"].get("url") == request["source"]["url"]
+                    and prefer == request.get("options", {}).get("prefer"))
+
+        return await voice_node.find_job(client, voice_node.known_jobs(inbox), matches)
+
     def failure(self, job):
         return REASONS.get(job.get("error_code"), "transcription_failed")
 
@@ -137,13 +147,13 @@ class VideoJob(managed_job.NodeJob):
             return "no_speech"
         voice_node.check_transcript(result)
         markdown = await read(path + "/exports/md")
-        voice_node.check_export(markdown, "md", result)
+        voice_node.check_export(markdown, "md")
         files = {"source.json": json.dumps(source, ensure_ascii=False).encode(), PRIMARY: markdown.content}
         media = {"source.json": "application/json", PRIMARY: "text/markdown"}
         missing = []
         response = await read(path + "/exports/srt", optional=True)
         try:
-            voice_node.check_export(response, "srt", result)
+            voice_node.check_export(response, "srt")
             files["subtitles.srt"], media["subtitles.srt"] = response.content, "application/x-subrip"
         except (UnicodeDecodeError, Unverified):
             missing.append("subtitles.srt")

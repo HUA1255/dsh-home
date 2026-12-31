@@ -131,17 +131,9 @@ summary{cursor:pointer}
       const describe = (parent, label, cap) => {
         const details = append(parent, "details", "");
         append(details, "summary", label);
-        const {approval, previous, supported, ...contract} = cap;
+        const {approval, supported, ...contract} = cap;
         append(details, "div", JSON.stringify(contract, null, 2), "diff");
       };
-      if (row.conflict) {
-        append(card, "strong", row.conflict === "revision_reused" ? "同版本内容变化，已冻结" : "声明版本回退，已冻结");
-        if (row.candidate) {
-          append(card, "p", `候选版本 ${row.candidate.manifest_revision}。重新登记会清除原审批。`);
-          for (const cap of row.candidate.capabilities) describe(card, "候选 · " + cap.id, cap);
-          button(card, "核实后重新登记", "resolve", "stop");
-        }
-      }
       if (row.removed?.length) append(card, "p", "已移除 · " + row.removed.join("、"));
       for (const cap of row.capabilities) {
         const item = append(card, "div", "", "grant");
@@ -151,7 +143,6 @@ summary{cursor:pointer}
         append(item, "p", "数据使用 · " + cap.data_use.join("、"));
         if (cap.model) append(item, "p", "OpenCode Go · " + cap.model);
         if (cap.provider) append(item, "p", "搜索服务 · " + cap.provider);
-        if (cap.previous) describe(item, "变更前", cap.previous);
         describe(item, "当前声明", cap);
         const fields = () => ({capability:cap.id});
         if (!cap.supported) append(item, "small", "适配器不兼容，不可批准。");

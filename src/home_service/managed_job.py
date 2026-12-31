@@ -1,4 +1,4 @@
-"""单节点任务。一次运行对应一个节点任务，受理未知时绝不自动重发。"""
+"""单节点任务。提交途中断线时先查有没有受理，没有就重发，最多两次。"""
 
 import asyncio
 import logging
@@ -47,6 +47,15 @@ def update(db, row, state, *, reason=None, job_id=None, retryable=False, delay=0
         (state, reason, job_id, retryable, time.time() + delay, failures, row["run_id"], row["attempt"]))
 
 
+def insert(db, run_id, attempt, job_id=None, delay=0):
+    db.execute("INSERT INTO home_jobs(run_id,attempt,state,job_id,next_check) VALUES (?,?,'queued',?,?)",
+               (run_id, attempt, job_id, time.time() + delay))
+
+
+def again(db, row):
+    insert(db, row["run_id"], row["attempt"] + 1, delay=article.RESEND_DELAY)
+
+
 class NodeJob:
     """子类只描述节点、请求体、来源核对和成果，状态推进在这里统一处理。"""
 
@@ -66,6 +75,9 @@ class NodeJob:
 
     def failure(self, job):
         return self.step + "_failed"
+
+    async def adopt(self, inbox, row, client):
+        """重发前查找节点其实已经受理的任务，返回编号。节点不提供来源时直接重发。"""
 
     def refusal(self, response):
         """节点明确没有建单时返回原因。"""
@@ -91,10 +103,8 @@ class NodeJob:
         if retry is not None:
             if retry.attempt != task["attempt"] or task["state"] != "failed" or not task["retryable"]:
                 raise Rejected(409, "NOT_RETRYABLE")
-            # 读中断后只续查。若此时发现远端失败，另行确认才能重试节点任务。
-            state = "running" if task["reason"] == "read_interrupted" else "queued"
-            db.execute("INSERT INTO home_jobs(run_id,attempt,state,job_id) VALUES (?,?,?,?)",
-                       (row["run_id"], task["attempt"] + 1, state, task["job_id"]))
+            insert(db, row["run_id"], task["attempt"] + 1,
+                   None if task["reason"] in article.FRESH else task["job_id"])
             return
         if task["state"] == "succeeded":
             raise Rejected(409, "ALREADY_COMPLETED")
@@ -102,11 +112,8 @@ class NodeJob:
             return
         db.execute("""UPDATE home_jobs SET cancel_requested_at=?, previous_reason=reason
             WHERE run_id=? AND attempt=?""", (time.time(), row["run_id"], task["attempt"]))
-        if (task["state"] in ("running", "dispatching") or task["reason"] == "submission_unknown"
-                or task["job_id"] and (task["state"] == "waiting" or task["reason"] == "read_interrupted")):
-            update(db, task, "waiting", reason="remote_cancel_unavailable")
-        else:
-            update(db, task, "cancelled")
+        remote = task["state"] in ("running", "dispatching") or (task["job_id"] and task["state"] == "waiting")
+        update(db, task, "cancelled", reason="remote_cancel_unavailable" if remote else None)
 
     def due(self, inbox):
         with inbox.store.transaction(write=False) as db:
@@ -121,8 +128,9 @@ class NodeJob:
             if not task or task["state"] != "queued":
                 return
             if not operations.authorized(db, inbox, row):
-                update(db, row, "waiting", reason="approval_required")
+                update(db, row, "waiting", reason="node_unverified")
                 return
+            operations.adopt(db, inbox, row)
             headers = (operations.model_headers(db, row, self.capability)
                        if self.capability in registry.MODEL_HEADERS else {})
             update(db, row, "dispatching")
@@ -141,15 +149,6 @@ class NodeJob:
                 inbox.files.ensure_capacity(db, sum(map(len, files.values())))
                 inbox.deliveries.publish(db, row, files, media, source, missing)
             update(db, row, state, **fields)
-
-    def denied(self, inbox, row, job_id=None):
-        """节点当前的外发去向与原授权不符。撤回该项审批，等管理员核对。"""
-        from . import operations
-
-        with inbox.store.transaction() as db:
-            operations.invalidate_destination(db, inbox, row, self.capability)
-            if active(db, row):
-                update(db, row, "waiting", reason="approval_required", job_id=job_id)
 
     def view(self, row, response, created=False):
         if response.status_code != (201 if created else 200):
@@ -170,8 +169,7 @@ class NodeJob:
         from . import operations
 
         if row["state"] == "dispatching":
-            await run_in_threadpool(self.record, inbox, row, "waiting", reason="submission_unknown")
-            return
+            raise registry.Unverified  # 上次进程在提交途中中断，由 pause 续接。
         with inbox.store.transaction(write=False) as db:
             slot = operations.node_slot(db, inbox, row, self.node)
         async with node_access.connect(slot, on_denied=inbox.catalog.business_denied) as client:
@@ -191,13 +189,15 @@ class NodeJob:
                 path = f"/v1/jobs/{job_id}"
                 job = self.view(row, await read(path))
                 if job["status"] == "failed" and job.get("error_code") == "DESTINATION_MISMATCH":
-                    await run_in_threadpool(self.denied, inbox, row)
-                    return
+                    raise registry.DestinationChanged
             elif row["state"] != "queued":
                 raise registry.Unverified
             if row["state"] == "queued" and (not job or (job["status"] == "failed" and job["retryable"])):
                 body = None if job else await run_in_threadpool(self.request, inbox, row)
                 await self.verify(inbox, client, slot, writing=True)
+                if row["attempt"] > 1 and not job and (known := await self.adopt(inbox, row, client)):
+                    await run_in_threadpool(self.record, inbox, row, "running", job_id=known)
+                    return
                 headers = await run_in_threadpool(self.dispatch, inbox, row)
                 if headers is None:
                     return
@@ -206,15 +206,13 @@ class NodeJob:
                 else:
                     response = await client.post("/v1/jobs", headers=headers, json=body)
                 if self.node == "brew" and response.status_code == 412:
-                    await run_in_threadpool(self.denied, inbox, row)
-                    return
+                    raise registry.DestinationChanged
                 if not job and (reason := self.refusal(response)):
                     await run_in_threadpool(self.record, inbox, row, "failed", reason=reason)
                     return
                 job = self.view(row, response, created=not job)
                 if job["status"] == "failed" and job.get("error_code") == "DESTINATION_MISMATCH":
-                    await run_in_threadpool(self.denied, inbox, row, job["id"])
-                    return
+                    raise registry.DestinationChanged
                 await run_in_threadpool(self.record, inbox, row, "running", job_id=job["id"])
                 return
             if job["status"] in ("queued", "running"):
@@ -236,7 +234,8 @@ class NodeJob:
             await self.process(inbox, row)
         except (httpx.HTTPError, httpx.InvalidURL, ValueError, KeyError, TypeError, AttributeError,
                 registry.Unverified, Rejected, OSError, RecursionError, sqlite3.Error) as exc:
-            await run_in_threadpool(article.pause, inbox, row, exc, active=active, update=update)
+            await run_in_threadpool(article.pause, inbox, row, exc, table="home_jobs",
+                                    active=active, update=update, again=again)
 
     async def serve(self, inbox):
         while True:

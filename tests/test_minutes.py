@@ -40,7 +40,7 @@ def brew(voice, monkeypatch):
             return httpx.Response(200, json=manifest, headers=node["headers"])
         if request.method == "POST":
             node["writes"].append(path)
-            assert request.headers[MODEL] == "example/a"
+            assert request.headers[MODEL] == node["headers"][MODEL]
             while node.get("block"):
                 await asyncio.sleep(.01)
             if node.get("timeout"):
@@ -103,20 +103,13 @@ def prepare(client, admin, beer):
     return form, plan
 
 
-def test_changed_destination_expires_plan_even_after_restoring_model(brew, admin, beer):
+def test_model_change_keeps_meeting_available(brew, admin, beer):
     with managed() as client:
-        form, plan = prepare(client, admin, beer)
-        for rev, model in enumerate(["example/b", "example/a"], start=3):
-            brew["headers"][MODEL] = model
-            view = change(client, admin, "test", rev, node="brew")
-            assert view["capabilities"][1]["approval"] == "pending"
-            assert upload(client, beer, plan).status_code == 409
-            assert intent(client, beer)["operation"] == "audio.transcribe"
-        change(client, admin, "accept", 5, node="brew", capability="text.summarize")
-        assert intent(client, beer)["operation"] == "audio.transcribe"
-        assert meeting(client, beer)["offer_revision"] != form["offer_revision"]
-        assert upload(client, beer, plan).status_code == 409
-        assert not brew["writes"]
+        prepare(client, admin, beer)
+        brew["headers"][MODEL] = "example/b"
+        view = change(client, admin, "test", 3, node="brew")
+        assert view["capabilities"][1]["approval"] == "approved"
+        assert "example/b" in str(meeting(client, beer)["data_use"])
 
 
 @pytest.mark.parametrize("headers", [
@@ -156,7 +149,7 @@ def test_summary_is_never_dispatched_after_device_revoked(brew, voice, admin, be
         revoke(client, admin, beer)
         voice.status = "succeeded"
         result = stopped(client, admin, run)
-        assert result["step"] == "summary" and result["reason"] == "approval_required"
+        assert result["step"] == "summary" and result["reason"] == "node_unverified"
         assert not brew["writes"]
 
 
@@ -188,7 +181,7 @@ def test_summary_retry_publishes_one_complete_delivery_after_restart(brew, voice
     assert brew["writes"] == ["/v1/jobs", "/v1/jobs/sum-1/retry"]
 
 
-def test_model_change_pauses_unsent_summary_owner_can_recover_transcript(brew, voice, admin, beer, identities):
+def test_model_change_between_steps_uses_the_new_model(brew, voice, admin, beer, identities):
     import hashlib
 
     other = bearer(identities.approve_device(admin, app="beer", targets=["work"]))
@@ -199,38 +192,35 @@ def test_model_change_pauses_unsent_summary_owner_can_recover_transcript(brew, v
         until(client, beer, run, lambda _: voice.block in voice.calls)
         brew["headers"][MODEL] = "example/b"
         voice.block = None
-        result = until(client, beer, run, lambda r: r["status"] == "waiting")
-        assert result["reason"] == "approval_required" and result["step"] == "summary"
-    with managed() as client:
+        until(client, beer, run, lambda r: r["status"] == "succeeded")
         path = run["status_url"] + "/transcript"
         assert client.get(path, headers=other).status_code == 403
         response = client.get(path, headers=beer)
         assert response.content == voice.exports["md"][1].encode()
         assert response.headers["x-content-sha256"] == hashlib.sha256(response.content).hexdigest()
         assert int(response.headers["content-length"]) == len(response.content)
-        assert client.get(run["status_url"] + "/result", headers=beer).status_code == 403
-        assert not brew["writes"]
 
 
-@pytest.mark.parametrize("fields,reason", [
-    ({"timeout": True}, "submission_unknown"),
-    ({"status": 412}, "approval_required"),
-    ({"source": "wrong-job"}, "node_unverified"),
-    ({"state": "failed", "error_code": "DESTINATION_MISMATCH"}, "approval_required"),
+@pytest.mark.parametrize("fields,reason,sent", [
+    ({"timeout": True}, "submission_unknown", 3), ({"status": 412}, "destination_changed", 3),
+    ({"source": "wrong-job"}, "result_invalid", 1),
+    ({"state": "failed", "error_code": "DESTINATION_MISMATCH"}, "destination_changed", 3),
 ])
-def test_ambiguous_or_wrong_summary_never_replays_or_publishes(brew, voice, admin, beer, fields, reason):
+def test_unusable_summary_fails_and_retry_starts_over(brew, voice, admin, beer, fields, reason, sent):
     brew.update(fields)
     voice.status = "succeeded"
     with managed() as client:
         run = start(client, admin, beer)
-        result = until(client, beer, run, lambda r: r["status"] in ("waiting", "failed"))
-        assert result["status"] == "waiting" and result["reason"] == reason
-    with managed() as client:
-        assert client.get(run["status_url"], headers=beer).json() == result
-        assert client.post(run["status_url"] + "/retry", headers=beer,
-                           json={"attempt": result["attempt"]}).status_code == 409
+        result = until(client, beer, run, lambda r: r["status"] == "failed" and r["attempt"] == sent + 1)
+        assert result["reason"] == reason and result["retryable"]
         assert client.get("/v1/deliveries", headers=beer).json() == {"deliveries": []}
-        assert brew["writes"] == ["/v1/jobs"]
+        assert brew["writes"] == ["/v1/jobs"] * sent
+        for key in fields:
+            brew.pop(key)
+        assert client.post(run["status_url"] + "/retry", headers=beer,
+                           json={"attempt": result["attempt"]}).status_code == 202
+        until(client, beer, run, lambda r: r["status"] == "succeeded")
+        assert voice.calls.count("/v1/jobs") == 1
 
 
 def test_known_summary_survives_restart_without_resending_and_lists_missing_subtitles(brew, voice, admin, beer):
@@ -270,12 +260,11 @@ def test_lost_summary_retry_response_stops_without_reissuing(brew, voice, admin,
         assert client.post(retry, headers=beer, json={"attempt": failed["attempt"]}).status_code == 202
         result = until(client, beer, run, lambda r: r["attempt"] > failed["attempt"]
                        and r["status"] in ("failed", "waiting"))
-        assert result["status"] == "waiting" and result["reason"] == "submission_unknown"
-        assert client.post(retry, headers=beer, json={"attempt": result["attempt"]}).status_code == 409
+        assert result["status"] == "failed" and result["reason"] == "summary_failed" and result["retryable"]
     assert brew["writes"] == ["/v1/jobs", "/v1/jobs/sum-1/retry"]
 
 
-def test_meeting_intermediate_expires_and_validates_content(brew, voice, admin, beer, identities):
+def test_meeting_intermediate_validates_content(brew, voice, admin, beer, identities):
     voice.status = "succeeded"
     brew["state"] = "failed"
     with managed() as client:
@@ -284,23 +273,8 @@ def test_meeting_intermediate_expires_and_validates_content(brew, voice, admin, 
         path = run["status_url"] + "/transcript"
         assert client.get(path, headers=beer).status_code == 200
         with identities.transaction() as db:
-            db.execute("UPDATE home_minutes_transcripts SET completed_at=completed_at-604800")
-        assert client.get(path, headers=beer).status_code == 410
-        with identities.transaction() as db:
-            db.execute("UPDATE home_minutes_transcripts SET completed_at=completed_at+604800")
             db.execute("UPDATE home_transcription_outputs SET content=? WHERE role='transcript.md'", (b"damaged",))
         assert client.get(path, headers=beer).status_code == 409
-
-
-def test_recheck_model_before_first_audio_dispatch(brew, voice, admin, beer):
-    with managed() as client:
-        form, plan = prepare(client, admin, beer)
-        file = upload(client, beer, plan).json()
-        brew["headers"][MODEL] = "example/b"
-        run = submit(client, beer, dict(form, plan_id=plan["plan_id"], input=file, request_id="before")).json()
-        result = until(client, beer, run, lambda r: r["status"] == "waiting" or "/v1/files" in voice.calls)
-        assert "/v1/files" not in voice.calls
-        assert result["reason"] == "approval_required"
 
 
 def test_pre_minutes_database_keeps_old_delivery_and_never_summarizes(voice, admin, beer, identities):
@@ -351,7 +325,7 @@ def test_cancel_during_summary_creation_preserves_remote_uncertainty_after_resta
         cancel = run["status_url"] + "/cancel"
         result = client.post(cancel, headers=beer).json()
         brew["block"] = False
-        assert result["status"] == "waiting" and result["reason"] == "remote_cancel_unavailable"
+        assert result["status"] == "cancelled" and result["reason"] == "remote_cancel_unavailable"
         assert result["step"] == "summary" and result["cancel_requested_at"]
         time.sleep(.35)  # 让迟到的受理号返回并经过下一次调度
         assert client.get(run["status_url"], headers=beer).json() == result
@@ -359,44 +333,6 @@ def test_cancel_during_summary_creation_preserves_remote_uncertainty_after_resta
         assert client.post(cancel, headers=beer).json() == result
         assert client.get("/v1/deliveries", headers=beer).json() == {"deliveries": []}
         assert brew["writes"] == ["/v1/jobs"] and not brew["reads"]
-
-
-@pytest.mark.parametrize("rejection", [{"status": 412}, {"state": "failed", "error_code": "DESTINATION_MISMATCH"}])
-def test_destination_rejection_invalidates_other_plans_even_if_next_probe_sees_old_model(
-        brew, voice, admin, beer, rejection):
-    voice.status = "succeeded"
-    brew.update(rejection)
-    with managed() as client:
-        form, plan = prepare(client, admin, beer)
-        other = client.post("/v1/plans", headers=beer, json=form).json()
-        assert confirm(client, beer, other).status_code == 200
-        file = upload(client, beer, plan).json()
-        run = submit(client, beer, dict(form, plan_id=plan["plan_id"], input=file, request_id="first")).json()
-        result = until(client, beer, run, lambda r: r["status"] == "waiting")
-        assert result["reason"] == "approval_required"
-        assert [op["id"] for op in business(client, beer)] == ["audio.transcribe"]
-        current = change(client, admin, "test", 4, node="brew")
-        assert current["capabilities"][1]["approval"] == "pending"
-        change(client, admin, "accept", 5, node="brew", capability="text.summarize")
-        assert meeting(client, beer)["offer_revision"] != form["offer_revision"]
-        assert upload(client, beer, other, request_id="second").status_code == 409
-        assert brew["writes"] == ["/v1/jobs"]
-
-
-def test_late_rejection_does_not_revoke_fresh_approval_of_same_model(brew, voice, admin, beer):
-    voice.status = "succeeded"
-    brew.update(block=True, status=412)
-    with managed() as client:
-        run = start(client, admin, beer)
-        until(client, beer, run, lambda _: bool(brew["writes"]))
-        change(client, admin, "withdraw", 3, node="brew", capability="text.summarize")
-        change(client, admin, "accept", 4, node="brew", capability="text.summarize")
-        current = meeting(client, beer)
-        brew["block"] = False
-        result = until(client, beer, run, lambda r: r["status"] == "waiting")
-        assert result["reason"] == "approval_required"
-        assert meeting(client, beer) == current
-        assert brew["writes"] == ["/v1/jobs"]
 
 
 @pytest.mark.parametrize("vision,search,vision_ok,essay_ok", [
@@ -479,19 +415,4 @@ def test_upgrade_hides_unsafe_cached_models_before_another_probe(brew, admin, be
         for path in (ADMIN,):
             page = client.get(path, headers=bearer(admin)).text
             assert model not in page and "sk-example-only" not in page
-        assert intent(client, beer)["operation"] == "audio.transcribe"
-
-
-def test_recheck_before_retry_stops_at_first_destination_mismatch(brew, voice, admin, beer):
-    voice.status = "succeeded"
-    brew["state"] = "failed"
-    with managed() as client:
-        run = start(client, admin, beer)
-        failed = until(client, beer, run, lambda r: r["status"] == "failed")
-        brew["error_code"] = "DESTINATION_MISMATCH"
-        retry = run["status_url"] + "/retry"
-        assert client.post(retry, headers=beer, json={"attempt": failed["attempt"]}).status_code == 202
-        result = until(client, beer, run, lambda r: r["status"] == "waiting")
-        assert result["reason"] == "approval_required"
-        assert brew["writes"] == ["/v1/jobs"] and len(brew["reads"]) == 2
         assert intent(client, beer)["operation"] == "audio.transcribe"

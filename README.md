@@ -29,15 +29,17 @@ uv sync --locked
 
 1. 用服务账号在仓库根目录运行 `uv sync --locked --no-dev`。在仓库外创建权限 700 的数据目录，按[环境模板](deploy/home-service.env.example)填写绝对路径。配置文件仅允许服务账号读取。新库由[本机管理员命令](deploy/identity.md)创建。已初始化的实例复用原库和凭据。
 2. 按[身份入口文档](deploy/identity.md)设置 HTTPS 转发和[用户级 LaunchAgent](deploy/org.example.home-identity.plist)。仅运行一个托管进程，禁用访问日志。服务账号须能写入数据库和收件目录。网关不对公网开放。
-3. [配置节点访问模式](deploy/node-access.md)和[录音原件归档](deploy/nas.md)。节点可分别启用，均未启用时仍可原样收件。旧节点只读预设不能执行模板。
+3. [配置节点访问模式](docs/archive/node-access.md)和[录音原件归档](docs/archive/nas.md)。节点可分别启用，均未启用时仍可原样收件。旧节点只读预设不能执行模板。
 4. [升级和回退](deploy/upgrade.md)涉及暂停提交、核对在途任务、停用旧启动项、一致备份和验证。不要覆盖新资料或把任务重投到旧队列。
 
 ## HTTP 接口
 
-- 管理员通过 `/manage/pairings` [批准、拒绝或撤销设备](deploy/pairing.md)。申请者凭申请证明领取一次设备凭证，撤销前一直有效。
-- 管理员在 `/manage` [管理节点连接](deploy/catalog.md)。设备通过 `GET /v1/capabilities` 获取自己的目录。
-- 用户逐次核对计划并确认。应用和目标可分别获准[原样收件](deploy/inbox.md)、[录音转写](deploy/transcription.md)、[会议纪要](deploy/minutes.md)、[图文保存](deploy/article.md)、[链接整理](deploy/mixed.md)、[视频链接转写](deploy/video.md)、[摘要](deploy/summary.md)和[研究短文](deploy/essay.md)。
-- 设备按[交付说明](deploy/delivery.md)下载、核验和确认。管理员从 `/manage/runs` 查看运行、待确认交付与通知结果。
+接口和行为以代码及测试为准，下面链接的功能说明已[归档](docs/archive/README.md)，不再更新。
+
+- 管理员通过 `/manage/pairings` [批准、拒绝或撤销设备](docs/archive/pairing.md)。申请者凭申请证明领取一次设备凭证，撤销前一直有效。
+- 管理员在 `/manage` [管理节点连接](docs/archive/catalog.md)。设备通过 `GET /v1/capabilities` 获取自己的目录。
+- 已配对的设备可以直接提交[原样收件](docs/archive/inbox.md)、[录音转写](docs/archive/transcription.md)、[会议纪要](docs/archive/minutes.md)、[图文保存](docs/archive/article.md)、[链接整理](docs/archive/mixed.md)、[视频链接转写](docs/archive/video.md)、[摘要](docs/archive/summary.md)和[研究短文](docs/archive/essay.md)。
+- 设备按[交付说明](docs/archive/delivery.md)下载、核验和确认。管理员从 `/manage/runs` 查看运行、待确认交付与通知结果。
 - 已配对的设备可通过 [`GET /v1/history`](deploy/upgrade.md#只读历史) 查阅历史录音、视频和图文，读取已有文字或下载录音原件。配对批准后即可访问，撤销后立即失效。
 
 ## 开发与贡献

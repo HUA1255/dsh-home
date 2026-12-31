@@ -80,7 +80,7 @@ class Content:
             if self.vision_error:
                 job.update(status="failed", retryable=self.vision_error == "temporary", error_code=self.vision_error)
             if path == "/v1/jobs":
-                assert request.headers[VISION] == "approved/model"
+                assert request.headers[VISION] == self.headers[VISION]
                 return httpx.Response(201, json=job)
             if path.endswith("/result"):
                 return httpx.Response(200, json={"job_id": "vision", "status": "succeeded",
@@ -180,15 +180,11 @@ def test_only_supported_article_sites_are_admitted(node, admin, beer):
         assert not node.calls
 
 
-def test_lost_resolve_response_can_be_retried_without_duplicate_job(node, admin, beer):
-    node.errors["/v1/resolve"] = httpx.ReadTimeout("lost")
+def test_lost_replies_are_sent_again_without_asking(node, admin, beer):
+    node.errors.update({"/v1/resolve": httpx.ReadTimeout("lost"), "/v1/jobs": httpx.ReadTimeout("lost")})
     with managed() as client:
-        run = start(client, beer, approve(client, admin, beer))
-        state = finish(client, beer, run, "failed")
-        assert state["reason"] == "resolve_interrupted" and state["retryable"]
-        assert client.post(run["status_url"] + "/retry", headers=beer, json={"attempt": 1}).status_code == 202
-        finish(client, beer, run)
-        assert [path for path, body in node.calls if body] == ["/v1/resolve", "/v1/resolve", "/v1/jobs"]
+        finish(client, beer, start(client, beer, approve(client, admin, beer)))
+        assert [path for path, body in node.calls if body] == ["/v1/resolve", "/v1/resolve", "/v1/jobs", "/v1/jobs"]
 
 
 PNG = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aALsAAAAASUVORK5CYII=")
@@ -240,32 +236,81 @@ def test_post_and_short_note_identity_and_content(site, node, admin, beer):
         assert (node.collected.get("text") or "周末去江边散步") in files["article.md"].decode()
 
 
-@pytest.mark.parametrize("change", ["wrong_page", "off_site", "wrong_note", "missing", "duplicate", "checksum"])
-def test_inconsistent_proof_never_reaches_delivery(change, node, admin, beer):
+@pytest.mark.parametrize("change", ["wrong_page", "off_site", "wrong_note"])
+def test_other_work_never_reaches_delivery(change, node, admin, beer):
     from .fake_brew import NOTE_URL, collect_result, resolve_reply
 
     illustrated(node)
-    first, second = node.collected["files"]
     if change == "wrong_page":
         node.resolved["canonical_url"] = WECHAT_URL + "x"
     if change == "off_site":
         node.resolved["canonical_url"] = "https://other.test/path"
     if change == "wrong_note":
         node.resolved = resolve_reply("image")
-        node.collected = collect_result(files=(), note_id="different") | {"files": [first, second]}
-    if change == "missing":
-        node.collected["files"].pop()
-    if change == "duplicate":
-        second.update(first)
-    if change == "checksum":
-        second["sha256"] = "0" * 64
+        node.collected = collect_result(files=(), note_id="different") | {"files": node.collected["files"]}
     with managed() as client:
         intent = approve(client, admin, beer)
         if change == "wrong_note":
             intent["input"]["url"] = NOTE_URL
-        finish(client, beer, start(client, beer, intent), "waiting")
-        if change in ("wrong_page", "off_site"):
-            assert node.calls == [("/v1/resolve", {"url": WECHAT_URL})]
+        failed = finish(client, beer, start(client, beer, intent), "failed")
+        assert failed["reason"] == "result_invalid" and failed["retryable"]
+
+
+def picture(format):
+    from io import BytesIO
+
+    from PIL import Image
+
+    output = BytesIO()
+    Image.new("RGB", (32, 24), "red").save(output, format)
+    return output.getvalue()
+
+
+@pytest.mark.parametrize("format,mime", [("HEIF", "image/heic"), ("AVIF", "image/avif")])
+def test_phone_photos_are_saved_as_jpeg(format, mime, node, admin, beer):
+    from io import BytesIO
+
+    from PIL import Image
+
+    from .fake_brew import NOTE_URL, collect_result, resolve_reply
+
+    illustrated(node)
+    first, second = node.collected["files"]
+    node.second = picture(format)
+    second.update(filename="02." + mime[-4:], content_type=mime, size_bytes=len(node.second),
+                  sha256=hashlib.sha256(node.second).hexdigest())
+    node.resolved = resolve_reply("image")
+    node.collected = collect_result(files=()) | {"files": [first, second]}
+    with managed() as client:
+        intent = approve(client, admin, beer)
+        intent["input"]["url"] = NOTE_URL
+        result, files = finish(client, beer, start(client, beer, intent))
+        assert {a["role"]: a["media_type"] for a in result["artifacts"]}["image-0002.jpg"] == "image/jpeg"
+        with Image.open(BytesIO(files["image-0002.jpg"])) as image:
+            assert image.format == "JPEG" and image.size == (32, 24)
+        assert result["source"]["image_count"] == 2 and "![](image-0002.jpg)" in files["article.md"].decode()
+
+
+@pytest.mark.parametrize("problem", ["absent", "checksum", "unreadable", "oversized"])
+def test_one_bad_image_does_not_hold_back_the_article(problem, node, admin, beer):
+    illustrated(node)
+    first, second = node.collected["files"]
+    if problem == "absent":
+        node.collected["files"].pop(0)
+    if problem == "checksum":
+        first["sha256"] = "0" * 64
+    if problem == "unreadable":
+        node.second = b"not an image"
+        first.update(id="second", size_bytes=12, sha256=hashlib.sha256(node.second).hexdigest(),
+                     content_type="image/heic", filename="01.heic")
+        second["id"] = "first"
+    if problem == "oversized":
+        first["size_bytes"] = 33 * 1024**2
+    with managed() as client:
+        result, files = finish(client, beer, start(client, beer, approve(client, admin, beer)))
+        assert result["source"]["image_count"] == 1 and files["image-0001.png"] == PNG
+        assert files["article.md"].decode() == (
+            "## 第一节\n\n开头一段。\n\n（这张图没能保存，可打开原文查看）\n\n中间一段。\n\n![](image-0001.png)\n\n结尾。")
 
 
 def test_only_selected_verified_vision_is_disclosed_and_partial_output_survives(node, admin, beer):
@@ -315,16 +360,17 @@ def test_known_failure_retries_only_original_job_after_restart(node, admin, beer
         assert paths.count("/v1/resolve") == paths.count("/v1/jobs") == paths.count("/v1/jobs/album/retry") == 1
 
 
-def test_uncertain_submission_is_never_retried_even_after_restart(node, admin, beer):
-    node.errors["/v1/jobs"] = httpx.ReadTimeout("unknown")
+def test_submission_stops_after_two_resends_and_can_be_retried(node, admin, beer):
+    node.poll_timeout = "/v1/jobs"
     with managed() as client:
         run = start(client, beer, approve(client, admin, beer))
-        waiting = finish(client, beer, run, "waiting")
-        assert waiting["reason"] == "submission_unknown"
+        failed = until(client, beer, run, lambda r: r["status"] == "failed" and r["attempt"] == 4)
+        assert failed["reason"] == "submission_unknown" and failed["retryable"]
+        assert [path for path, _ in node.calls].count("/v1/jobs") == 3
+    node.poll_timeout = None
     with managed() as client:
-        assert retry(client, beer, waiting).status_code == 409
-        assert client.post(run["status_url"] + "/cancel", headers=beer).json()["status"] == "waiting"
-        assert len(node.calls) == 2
+        assert retry(client, beer, failed).status_code == 202
+        finish(client, beer, run)
 
 
 @pytest.mark.parametrize("status", [404, 503])
@@ -375,17 +421,15 @@ def test_vision_failure_never_refetches_verified_originals(error, node, admin, b
 
 
 @pytest.mark.parametrize("error", [412, "DESTINATION_MISMATCH"])
-def test_destination_change_invalidates_approval_and_blocks_replay(error, node, admin, beer):
+def test_refused_model_leaves_images_unread_but_saves_the_article(error, node, admin, beer):
     illustrated(node)
     node.headers[VISION] = "approved/model"
     node.vision_error = error
     with managed() as client:
-        run = read_images(client, admin, beer)
-        waiting = finish(client, beer, run, "waiting")
-        assert waiting["reason"] == "approval_required" and not waiting["retryable"]
-        [op] = business(client, beer)
-        assert not op["options"] and len(op["data_use"]) == 1
-        assert node.vision_headers == ["approved/model"]
+        result, files = finish(client, beer, read_images(client, admin, beer))
+        assert "ocr.txt" in result["missing"] and files["image-0002.png"] == PNG
+        assert node.vision_headers == ["approved/model"] * 3
+        assert business(client, beer)[0]["options"]
 
 
 def test_cannot_forward_origin_job_id_to_different_instance(node, admin, beer):
@@ -415,7 +459,7 @@ def test_device_revoked_after_collect_blocks_new_vision_dispatch(node, admin, be
     node.job.update(status="succeeded")
     with managed() as client:
         waiting = stopped(client, admin, run)
-        assert waiting["step"] == "read_images" and waiting["reason"] == "approval_required"
+        assert waiting["step"] == "read_images" and waiting["reason"] == "node_unverified"
         assert not node.vision_headers
         assert [path for path, _ in node.calls].count("/v1/jobs") == 1
 
@@ -429,7 +473,7 @@ def test_cancel_while_running_is_local_and_survives_restart(node, admin, beer):
         assert response.status_code == 202 and response.json()["reason"] == "remote_cancel_unavailable"
     node.job.update(status="succeeded")
     with managed() as client:
-        waiting = finish(client, beer, run, "waiting")
+        waiting = finish(client, beer, run, "cancelled")
         assert waiting["cancel_requested_at"] and not waiting["retryable"]
         assert not any("cancel" in path for path, _ in node.calls)
 
@@ -446,7 +490,7 @@ def test_known_temporary_resolve_failure_allows_explicit_retry(node, admin, beer
 
 
 @pytest.mark.parametrize("field", ["source_job_id", "file_id"])
-def test_wrong_ocr_source_never_seals(field, node, admin, beer):
+def test_wrong_ocr_source_is_left_out(field, node, admin, beer):
     illustrated(node)
     node.headers[VISION] = "approved/model"
     if field == "source_job_id":
@@ -454,8 +498,8 @@ def test_wrong_ocr_source_never_seals(field, node, admin, beer):
     else:
         node.ocr["images"][0][field] = "second"
     with managed() as client:
-        result = finish(client, beer, read_images(client, admin, beer), "waiting")
-        assert result["step"] == "read_images" and not result["retryable"]
+        result, files = finish(client, beer, read_images(client, admin, beer))
+        assert "ocr.txt" in result["missing"] and "ocr.txt" not in files
 
 
 def test_local_mode_end_to_end_does_not_forward_legacy_credentials(node, admin, beer, monkeypatch):
@@ -476,14 +520,13 @@ def test_local_mode_end_to_end_does_not_forward_legacy_credentials(node, admin, 
         assert client.post(url, headers=beer, json=request).json()["receipt_id"] == response.json()["receipt_id"]
 
 
-def test_different_model_before_dispatch_blocks_data_release(node, admin, beer):
+def test_model_switched_after_acceptance_is_used_directly(node, admin, beer):
     illustrated(node)
     node.headers[VISION] = "approved/model"
     node.after_images = lambda: node.headers.update({VISION: "other/model"})
     with managed() as client:
-        result = finish(client, beer, read_images(client, admin, beer), "waiting")
-        assert result["reason"] == "approval_required"
-        assert not node.vision_headers
+        _, files = finish(client, beer, read_images(client, admin, beer))
+        assert "ocr.txt" in files and node.vision_headers == ["other/model"]
 
 
 @pytest.mark.parametrize(("step", "job"), [("collect", "album"), ("read_images", "vision")])
@@ -499,14 +542,14 @@ def test_cancel_after_poll_timeouts_stays_unconfirmed_across_restart(step, job, 
     node.poll_timeout = "/v1/jobs/" + job
     with managed() as client:
         run = read_images(client, admin, beer)
-        failed = finish(client, beer, run, "failed")
-        assert failed["step"] == step and failed["reason"] == "read_interrupted"
+        failed = finish(client, beer, run, "waiting")
+        assert failed["step"] == step and failed["reason"] == "node_unverified"
         assert node.calls.count((node.poll_timeout, None)) == 5
         cancel = client.post(run["status_url"] + "/cancel", headers=beer).json()
-        assert cancel["status"] == "waiting" and cancel["reason"] == "remote_cancel_unavailable"
+        assert cancel["status"] == "cancelled" and cancel["reason"] == "remote_cancel_unavailable"
     calls = node.calls.copy()
     with managed() as client:
-        waiting = finish(client, beer, run, "waiting")
+        waiting = finish(client, beer, run, "cancelled")
         assert waiting["cancel_requested_at"] == cancel["cancel_requested_at"]
         assert not waiting["retryable"] and retry(client, beer, failed).status_code == 409
         assert node.calls == calls
@@ -524,12 +567,9 @@ def test_rejected_vision_only_falls_back_after_checking_expired_source(node, adm
         run = read_images(client, admin, beer)
         until(client, beer, run, lambda r: r["step"] == "read_images")
     with managed() as client:
-        if empty:
-            result, files = finish(client, beer, run)
-            assert set(result["missing"]) == {"ocr.txt", "ocr-0001.txt", "ocr-0002.txt"}
-            assert "ocr.txt" not in files and files["image-0001.png"] == files["image-0002.png"] == PNG
-        else:
-            assert finish(client, beer, run, "waiting")["reason"] == "node_unverified"
+        result, files = finish(client, beer, run)
+        assert set(result["missing"]) == {"ocr.txt", "ocr-0001.txt", "ocr-0002.txt"}
+        assert "ocr.txt" not in files and files["image-0001.png"] == files["image-0002.png"] == PNG
         assert node.calls[-1] == (listing, None)
         assert [data["kind"] for path, data in node.calls if path == "/v1/jobs"] == ["collect", "read_images"]
         assert node.calls.count((listing + "/second/content", None)) == 1
@@ -547,7 +587,7 @@ def test_site_restrictions_do_not_invalidate_business_access(node, admin, beer, 
             intent["input"]["url"] = X_URL
         run = start(client, beer, intent)
         if code in ("AUTH_FORBIDDEN", "OTHER"):
-            assert finish(client, beer, run, "waiting")["reason"] == "approval_required"
+            assert finish(client, beer, run, "waiting")["reason"] == "node_unverified"
             assert not business(client, beer)
         else:
             failure = finish(client, beer, run, "failed")
@@ -566,11 +606,9 @@ def test_vision_readiness_drop_preserves_only_plain_article_access(node, admin, 
             intent["options"] = {"read_images": True}
         node.manifest["capabilities"][2]["ready"] = False
         run = start(client, beer, intent)
-        if selected:
-            assert finish(client, beer, run, "waiting")["reason"] == "approval_required"
-        else:
-            _, files = finish(client, beer, run)
-            assert files["image-0002.png"] == PNG and "ocr.txt" not in files
+        result, files = finish(client, beer, run)
+        assert files["image-0002.png"] == PNG and "ocr.txt" not in files
+        assert ("ocr.txt" in result["missing"]) == selected
         [op] = business(client, beer)
         assert not op["options"] and not op["optional_outputs"] and len(op["data_use"]) == 1
         assert op["offer_revision"] != intent["offer_revision"]
@@ -683,30 +721,3 @@ def test_storage_pause_after_explicit_vision_rejection_never_resubmits(node, adm
         manifest, files = finish(client, beer, run)
         assert "ocr.txt" in manifest["missing"] and files["image-0002.png"] == PNG
         assert len(node.vision_headers) == 1
-
-
-def test_not_ready_plus_model_change_stops_accepted_run(node, admin, beer):
-    node.headers[VISION] = "approved/model"
-    with managed() as client:
-        intent = approve(client, admin, beer, vision=True)
-        node.manifest["capabilities"][2]["ready"] = False
-        node.headers[VISION] = "different/model"
-        run = start(client, beer, intent)
-        assert finish(client, beer, run, "waiting")["reason"] == "approval_required"
-        [op] = business(client, beer)
-        assert not op["options"] and not node.calls
-
-
-def test_ambiguous_vision_rejection_never_falls_back_or_replays(node, admin, beer):
-    illustrated(node)
-    node.headers[VISION] = "approved/model"
-    node.after_images = lambda: node.errors.update({
-        "/v1/jobs": httpx.Response(422, json={"stage": "unknown", "error_code": "INVALID_REQUEST"})})
-    with managed() as client:
-        run = read_images(client, admin, beer)
-        waiting = finish(client, beer, run, "waiting")
-        assert waiting["reason"] == "submission_unknown"
-    with managed() as client:
-        assert retry(client, beer, waiting).status_code == 409
-        assert [path for path, _ in node.calls].count("/v1/jobs") == 2
-        assert not any(path.endswith("/files") for path, _ in node.calls)

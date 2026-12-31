@@ -3,6 +3,7 @@
 import asyncio
 import errno
 import hashlib
+import io
 import json
 import logging
 import re
@@ -14,12 +15,16 @@ from urllib.parse import parse_qs, urlsplit
 
 import httpx
 from fastapi.concurrency import run_in_threadpool
+from PIL import Image, ImageOps
+from pillow_heif import register_heif_opener
 
 from . import links, node_access
 from .inbox_files import Rejected
-from .registry import Unverified
-from .voice_node import TemporaryRead, body, check_read, checked_id
+from .registry import DestinationChanged, NodeUnready, TemporaryRead, Unverified, check_read
+from .voice_node import body, checked_id
 
+
+register_heif_opener()
 
 VERSION = 1
 PRIMARY = "article.md"
@@ -126,23 +131,18 @@ def control(db, inbox, row, retry):
         if current["reason"] == "collection_expired":
             enqueue(db, row["run_id"], current["attempt"] + 1, "collect")
         else:
-            enqueue(db, row["run_id"], current["attempt"] + 1, current["step"], current["job_id"])
-            if current["reason"] == "read_interrupted":
-                db.execute("UPDATE home_article_steps SET state='running' WHERE run_id=? AND attempt=?",
-                           (row["run_id"], current["attempt"] + 1))
+            # 结果不能用时重做这一步，其余失败先沿用原任务号。
+            fresh = current["reason"] in FRESH
+            step = "collect" if fresh and current["step"] == "images" else current["step"]
+            enqueue(db, row["run_id"], current["attempt"] + 1, step, None if fresh else current["job_id"])
         return
     if current["state"] == "succeeded":
         raise Rejected(409, "ALREADY_COMPLETED")
     if current["cancel_requested_at"] is not None or current["state"] == "cancelled":
         return
     db.execute("UPDATE home_article_runs SET cancel_requested_at=? WHERE run_id=?", (time.time(), row["run_id"]))
-    if current["state"] == "waiting":
-        return
-    polling = current["job_id"] and (current["state"] == "running" or current["reason"] == "read_interrupted")
-    if current["state"] == "dispatching" or polling:
-        update(db, current, "waiting", reason="remote_cancel_unavailable")
-    else:
-        update(db, current, "cancelled")
+    remote = current["state"] == "dispatching" or (current["job_id"] and current["state"] in ("running", "waiting"))
+    update(db, current, "cancelled", reason="remote_cancel_unavailable" if remote else None)
 
 
 def due(inbox):
@@ -178,8 +178,9 @@ def dispatch(inbox, row):
         if not current or current["state"] != "pending":
             return False
         if not operations.authorized(db, inbox, row):
-            update(db, row, "waiting", reason="approval_required")
+            update(db, row, "waiting", reason="node_unverified")
             return False
+        operations.adopt(db, inbox, row)
         update(db, row, "dispatching")
         return True
 
@@ -227,47 +228,43 @@ def resolved(inbox, row, result):
 
 
 TYPES = {"image/jpeg": "jpg", "image/png": "png", "image/webp": "webp", "image/gif": "gif"}
+MAX_IMAGE = 32 * 1024**2
+# 这些失败要重新提交，沿用原任务号只会得到同样的结果。
+FRESH = ("result_invalid", "destination_changed", "submission_unknown")
+RESENDS = 2
+RESEND_DELAY = 5
+LOST = "（这张图没能保存，可打开原文查看）"
 
 
 def image_list(result, job_id):
-    """Brew collect.py 以原文顺序生成 01.jpg 等文件，实况视频不属于原图。"""
-    files = result["files"]
-    if not isinstance(files, list) or len(files) > 512:
-        raise Unverified
-    images = []
-    seen = set()
-    total = 0
-    for item in files:
-        file_id = checked_id(item["id"])
-        path = f"/v1/jobs/{checked_id(job_id)}/files/{file_id}/content"
-        if file_id in seen or item["download_url"] != path:
-            raise Unverified
-        seen.add(file_id)
-        mime = item["content_type"]
-        if (mime == "video/mp4" and "note_id" in result and images
-                and item["filename"] == f"{len(images):02d}-live.mp4"):
-            continue
-        ext = TYPES[mime]
-        n = len(images) + 1
-        size = item["size_bytes"]
-        if (item["filename"] != f"{n:02d}.{ext}" or type(size) is not int or not 0 < size <= 32 * 1024**2
-                or not re.fullmatch("[0-9a-f]{64}", item["sha256"])):
-            raise Unverified
-        total += size
-        images.append(dict(id=file_id, media=mime, size=size, sha256=item["sha256"], role=f"image-{n:04d}.{ext}"))
-    if len(images) > 256 or total > 128 * 1024**2:
-        raise Unverified
+    """节点按原文顺序编号，如 01.jpg。实况视频和过大的图不取，正文里注明。"""
+    images, total = [], 0
+    for n, item in enumerate((f for f in result["files"] if not f["content_type"].startswith("video/")), 1):
+        file_id, media, size = checked_id(item["id"]), item["content_type"], item["size_bytes"]
+        number = re.match(r"[0-9]+", item["filename"])
+        kept = 0 < size <= MAX_IMAGE and total + size <= 4 * MAX_IMAGE and len(images) < 256
+        total += size if kept else 0
+        # Obsidian 不能显示 HEIC 等格式，保存时转成 JPG。
+        images.append(dict(id=file_id, media=media if media in TYPES else "image/jpeg", size=size, kept=kept,
+                           sha256=item["sha256"], role=f"image-{n:04d}.{TYPES.get(media, 'jpg')}",
+                           position=int(number[0]) if number else n))
     return images
 
 
-def checked_image(image, data):
+def portable(image, data):
+    """返回可直接显示的图片。认不出或转不了时返回空，由正文注明。"""
     signatures = {"image/jpeg": (b"\xff\xd8\xff",), "image/png": (b"\x89PNG\r\n\x1a\n",),
                   "image/gif": (b"GIF87a", b"GIF89a"), "image/webp": (b"RIFF",)}
-    if (len(data) != image["size"] or hashlib.sha256(data).hexdigest() != image["sha256"]
-            or not data.startswith(signatures[image["media"]])
-            or (image["media"] == "image/webp" and data[8:12] != b"WEBP")):
-        raise Unverified
-    return data
+    if data.startswith(signatures[image["media"]]) and (image["media"] != "image/webp" or data[8:12] == b"WEBP"):
+        return data
+    try:
+        with Image.open(io.BytesIO(data)) as picture:
+            output = io.BytesIO()
+            ImageOps.exif_transpose(picture).convert("RGB").save(
+                output, image["media"].removeprefix("image/").upper(), quality=92)
+    except (OSError, ValueError, SyntaxError, Image.DecompressionBombError):
+        return b""
+    return output.getvalue() if output.tell() <= MAX_IMAGE else b""
 
 
 def plain(text):
@@ -276,21 +273,28 @@ def plain(text):
 
 
 def markdown(result, images):
-    text = result["desc"] if "note_id" in result else result["text"]
-    if not isinstance(text, str) or (not text.strip() and not images):
-        raise Unverified
+    text = (result["desc"] if "note_id" in result else result["text"]) or ""
     if result["kind"] != "article":
         if quote := result.get("quote"):
             text += f"\n\n> {quote['author']} (@{quote['username']})\n> {quote['text']}"
         return "\n\n".join([plain(text)] + [f"![]({image['role']})" for image in images])
-    parts = []
-    for ref, image in zip(result["images"], images):
-        before, marker, text = text.partition(f"]({ref})")
+    parts, rest = [], []
+    # 没有采到的配图不留原站地址。
+    absent = [ref for n, ref in enumerate(result["images"], 1) if n not in {image["position"] for image in images}]
+    for ref in absent:
+        text = re.sub(r"!\[[^\]\n]*\]\(" + re.escape(ref) + r"\)", LOST, text, count=1)
+    refs = result["images"]
+    for image in images:
+        ref = refs[image["position"] - 1] if 0 < image["position"] <= len(refs) else None
+        before, marker, after = text.partition(f"]({ref})")
         prefix, opening, caption = before.rpartition("![")
         if not marker or not opening:
-            raise Unverified
+            # 正文里找不到位置的图放在文末。
+            rest.append(f"\n\n![]({image['role']})")
+            continue
         parts.extend([plain(prefix), plain(caption) + "\n" if caption else "", f"![]({image['role']})"])
-    return "".join(parts) + plain(text)
+        text = after
+    return "".join(parts) + plain(text) + "".join(rest)
 
 
 def published(result):
@@ -304,27 +308,23 @@ def published(result):
 
 
 def checked_collection(url, original, result, job_id):
-    identity = checked_page(url, original)
+    """只核对采到的确实是这篇作品。正文和图片以采集结果为准。"""
     site = original["platform"]
-    if original["kind"] != result["kind"] or platform(result["canonical_url"]) != site:
+    identity = checked_page(url, original)
+    if platform(result["canonical_url"]) != site:
+        raise Unverified
+    if site != "wechat" and (links.work_id(site, result["canonical_url"]) != identity
+                             or result.get("note_id", identity) != identity):
         raise Unverified
     images = image_list(result, job_id)
-    if site == "xiaohongshu":
-        if (not images or result["note_id"] != identity or result.get("platform", site) != site
-                or links.work_id(site, result["canonical_url"]) != identity):
-            raise Unverified
-    elif ("note_id" in result or checked_page(url, result) != identity
-          or (site == "wechat" and original["canonical_url"] != result["canonical_url"])
-          or not isinstance(result["images"], list) or len(result["images"]) != len(images)
-          or result["images"] != original["images"] or result["text"] != original["text"]):
+    text = markdown(result, images)
+    if not images and not text.strip():
         raise Unverified
     title, author = result["title"] or "", result["author"] or result.get("account") or ""
-    if not isinstance(title, str) or not isinstance(author, str):
-        raise Unverified
     source = dict(kind="link.url", url=url, platform=site, work_id=identity,
-                  canonical_url=original["canonical_url"], title=title, author=author, image_count=len(images),
-                  published_at=published(original))
-    return dict(source=source, text=markdown(result, images), images=images, job_id=job_id)
+                  canonical_url=original["canonical_url"], title=str(title), author=str(author),
+                  image_count=len(images), published_at=published(original))
+    return dict(source=source, text=text, images=images, job_id=job_id)
 
 
 def collected(inbox, row, result):
@@ -341,14 +341,18 @@ def collected(inbox, row, result):
 
 
 def article_files(db, row, collection):
-    files = {PRIMARY: collection["text"].encode()}
-    media = {PRIMARY: "text/markdown"}
+    """没能保存的图不进成果，正文原位注明。其余图片重新连续编号。"""
+    text, media, files = collection["text"], {PRIMARY: "text/markdown"}, {}
     saved = dict(db.execute("""SELECT file_id,content FROM home_article_images
                              WHERE run_id=? AND job_id=?""", (row["run_id"], collection["job_id"])))
     for image in collection["images"]:
-        files[image["role"]] = checked_image(image, saved[image["id"]])
-        media[image["role"]] = image["media"]
-    return files, media
+        role = f"image-{len(files) + 1:04d}.{TYPES[image['media']]}"
+        kept = saved[image["id"]]
+        text = text.replace(f"![]({image['role']})", f"![]({role})" if kept else LOST, 1)
+        if kept:
+            files[role], media[role] = kept, image["media"]
+    source = {**collection["source"], "image_count": len(files)}
+    return {PRIMARY: text.encode(), **files}, media, source
 
 
 def publish(db, inbox, row, collection, *, ocr=None, missing=()):
@@ -358,12 +362,12 @@ def publish(db, inbox, row, collection, *, ocr=None, missing=()):
         update(db, row, "succeeded")
         return mixed.join(db, inbox, row)
 
-    files, media = article_files(db, row, collection)
+    files, media, source = article_files(db, row, collection)
     if ocr:
         files["ocr.txt"] = ocr.encode()
         media["ocr.txt"] = "text/plain"
     inbox.files.ensure_capacity(db, sum(map(len, files.values())))
-    inbox.deliveries.publish(db, row, files, media, collection["source"], list(missing))
+    inbox.deliveries.publish(db, row, files, media, source, list(missing))
     db.execute("DELETE FROM home_article_images WHERE run_id=? AND job_id=?", (row["run_id"], collection["job_id"]))
     update(db, row, "succeeded", reason="images_unread" if missing else None)
 
@@ -377,15 +381,6 @@ def without_vision(inbox, row):
     with inbox.store.transaction() as db:
         if active(db, row):
             publish(db, inbox, row, collection, missing=[*missing, "ocr.txt"])
-
-
-def destination_changed(inbox, row):
-    from . import operations
-
-    with inbox.store.transaction() as db:
-        operations.invalidate_destination(db, inbox, row, "image.read")
-        if active(db, row):
-            update(db, row, "waiting", reason="approval_required")
 
 
 def gone(response):
@@ -408,6 +403,9 @@ def next_image(inbox, row, collection):
             WHERE run_id=? AND job_id=?""", (row["run_id"], collection["job_id"]))}
         for image in collection["images"]:
             if image["id"] not in saved:
+                if not image.get("kept", True):
+                    keep(db, row, collection, image, b"")
+                    continue
                 inbox.files.ensure_capacity(db, image["size"])
                 return image
         if saved and json.loads(row["payload"])["options"].get("read_images"):
@@ -415,6 +413,11 @@ def next_image(inbox, row, collection):
             enqueue(db, row["run_id"], row["attempt"] + 1, "read_images")
         else:
             publish(db, inbox, row, collection)
+
+
+def keep(db, row, collection, image, content):
+    db.execute("INSERT OR IGNORE INTO home_article_images VALUES (?,?,?,?)",
+               (row["run_id"], collection["job_id"], image["id"], content))
 
 
 async def copy_image(inbox, row, client, slot):
@@ -429,20 +432,23 @@ async def copy_image(inbox, row, client, slot):
             await response.aread()
             if gone(response):
                 return await run_in_threadpool(expired, inbox, row)
-        if (check_read(response).status_code != 200 or response.headers.get("content-type") != image["media"]
-                or response.headers.get("content-encoding", "identity") != "identity"):
-            raise Unverified
+        check_read(response)
         data = bytearray()
-        async for block in response.aiter_bytes():
-            data.extend(block)
-            if len(data) > image["size"]:
-                raise Unverified
-    verified = checked_image(image, bytes(data))
+        if response.status_code == 200:
+            async for block in response.aiter_bytes():
+                data.extend(block)
+                if len(data) > image["size"]:
+                    break
+    if hashlib.sha256(data).hexdigest() != image["sha256"]:
+        # 传坏了重取，仍不对就放弃这一张。
+        if row["failures"] < 1:
+            raise TemporaryRead
+        data = b""
+    verified = await run_in_threadpool(portable, image, bytes(data))
     with inbox.store.transaction() as db:
         if active(db, row):
             inbox.files.ensure_capacity(db, len(verified))
-            db.execute("INSERT INTO home_article_images VALUES (?,?,?,?)",
-                       (row["run_id"], collection["job_id"], image["id"], verified))
+            keep(db, row, collection, image, verified)
             update(db, row, "running")
 
 
@@ -453,7 +459,7 @@ def read_result(inbox, row, result):
         raise Unverified
     missing, blocks = [], []
     for n, (image, item) in enumerate(zip(collection["images"], result["images"]), 1):
-        if item["file_id"] != image["id"] or item["filename"] != f"{n:02d}.{TYPES[image['media']]}":
+        if item["file_id"] != image["id"]:
             raise Unverified
         if item["error_code"]:
             missing.append(f"ocr-{n:04d}.txt")
@@ -485,9 +491,7 @@ async def process(inbox, row):
     if row["state"] == "publishing":
         return await run_in_threadpool(without_vision, inbox, row)
     if row["state"] == "dispatching":
-        if row["step"] == "resolve":
-            return await run_in_threadpool(record, inbox, row, "failed", reason="resolve_interrupted", retryable=True)
-        return await run_in_threadpool(record, inbox, row, "waiting", reason="submission_unknown")
+        raise Unverified  # 上次进程在提交途中中断，由 pause 续接。
     with inbox.store.transaction(write=False) as db:
         slot = operations.brew_slot(db, inbox, row)
     async with node_access.connect(slot, on_denied=inbox.catalog.business_denied) as client:
@@ -501,8 +505,8 @@ async def process(inbox, row):
                 if gone(response):
                     return await run_in_threadpool(expired, inbox, row)
                 current = job_view(response, row)
-                if current.get("error_code") == "DESTINATION_MISMATCH" and row["step"] == "read_images":
-                    return await run_in_threadpool(destination_changed, inbox, row)
+                if current.get("error_code") == "DESTINATION_MISMATCH":
+                    raise DestinationChanged
                 if current["status"] != "failed" or not current["retryable"]:
                     return await run_in_threadpool(record, inbox, row, "running")
             url = json.loads(row["payload"])["input"]["url"]
@@ -511,18 +515,23 @@ async def process(inbox, row):
                 # 旧库可能已拆分分支。新派、重试和原图过期后的重采都按原操作复核作品。
                 operations.BUILTINS[row["operation"]].checked_page(url, page)
                 url = collect_url(url, page)
-            headers = {}
             if row["step"] == "read_images":
+                with inbox.store.transaction(write=False) as db:
+                    spec = operations.current(db, inbox, row)
+                if spec and "image.read" not in spec["models"]:
+                    return await run_in_threadpool(without_vision, inbox, row)
                 collection = json.loads(row["collection"])
                 payload = {"kind": "read_images", "source_job_id": checked_id(collection["job_id"]),
                            "file_ids": [checked_id(image["id"]) for image in collection["images"]]}
-                with inbox.store.transaction(write=False) as db:
-                    headers = operations.model_headers(db, row, "image.read")
             else:
                 payload = {"kind": "collect", "url": url}
             await inbox.catalog.verify_brew(client, slot, writing=True)
             if not await run_in_threadpool(dispatch, inbox, row):
                 return
+            headers = {}
+            if row["step"] == "read_images":
+                with inbox.store.transaction(write=False) as db:
+                    headers = operations.model_headers(db, row, "image.read")
             if row["step"] == "resolve":
                 response = await client.post("/v1/resolve", json={"url": url})
                 # 同步解析不创建任务。只有明确的应用级失败可由原设备重新请求。
@@ -537,15 +546,15 @@ async def process(inbox, row):
                     try:
                         return await run_in_threadpool(resolved, inbox, row, body(response))
                     except (KeyError, TypeError, ValueError, Unverified):
-                        return await run_in_threadpool(record, inbox, row, "waiting", reason="node_unverified")
-                return await run_in_threadpool(record, inbox, row, "waiting", reason="approval_required")
+                        pass
+                return await run_in_threadpool(record, inbox, row, "failed", reason="result_invalid", retryable=True)
             if row["job_id"]:
                 response = await client.post(path + "/retry", headers=headers)
             else:
                 response = await client.post("/v1/jobs", json=payload, headers=headers)
             if row["step"] == "read_images":
                 if response.status_code == 412:
-                    return await run_in_threadpool(destination_changed, inbox, row)
+                    raise DestinationChanged
                 if gone(response):
                     return await run_in_threadpool(without_vision, inbox, row)
                 if not row["job_id"] and response.status_code == 422:
@@ -580,7 +589,7 @@ async def process(inbox, row):
             return await run_in_threadpool(record, inbox, row, "running", delay=2)
         if job["status"] == "failed" and row["step"] == "read_images":
             if job.get("error_code") == "DESTINATION_MISMATCH":
-                return await run_in_threadpool(destination_changed, inbox, row)
+                raise DestinationChanged
             if not job["retryable"]:
                 return await run_in_threadpool(without_vision, inbox, row)
         if job["status"] != "succeeded":
@@ -598,33 +607,54 @@ async def process(inbox, row):
         await run_in_threadpool(complete, inbox, row, envelope["result"])
 
 
-def pause(inbox, row, exc, *, active=active, update=update):
+def again(db, row):
+    enqueue(db, row["run_id"], row["attempt"] + 1, row["step"])
+    db.execute("UPDATE home_article_steps SET next_check=? WHERE run_id=? AND attempt=?",
+               (time.time() + RESEND_DELAY, row["run_id"], row["attempt"] + 1))
+
+
+def pause(inbox, row, exc, *, table="home_article_steps", active=active, update=update, again=again):
+    """出错后的统一去向：能续就续，没受理就重发，结果不能用就报失败。不停下来等人核对。"""
     with inbox.store.transaction() as db:
-        if current := active(db, row):
-            if current["state"] == "dispatching":
-                if "step" in current.keys() and current["step"] in ("resolve", "refresh"):
-                    # 解析是同步读取，节点不建任务。回执丢失时重新解析不会产生重复任务。
-                    return update(db, current, "failed", reason="resolve_interrupted", retryable=True)
-                return update(db, current, "waiting", reason="submission_unknown")
-            storage = current["reason"] in ("insufficient_storage", "storage_unavailable")
-            full = (isinstance(exc, Rejected) and exc.status == 507
-                    or getattr(exc, "sqlite_errorcode", None) == sqlite3.SQLITE_FULL
-                    or getattr(exc, "errno", None) in (errno.ENOSPC, errno.EDQUOT))
-            if full or isinstance(exc, (sqlite3.Error, OSError)):
-                failures = current["failures"] if storage else 0
-                reason = "insufficient_storage" if full else "storage_unavailable"
-                update(db, current, current["state"], reason=reason,
-                       delay=min(300, 5 * 2 ** min(6, failures)), failures=failures + 1)
-                return
-            if isinstance(exc, (httpx.TransportError, TemporaryRead)):
-                failures = 0 if storage else current["failures"]
-                if failures < 4:
-                    update(db, current, current["state"], delay=2 ** failures, failures=failures + 1)
-                    return
-                reason = "read_interrupted" if current["state"] == "running" else "probe_interrupted"
-                update(db, current, "failed", reason=reason, retryable=True)
-                return
-            update(db, current, "waiting", reason="node_unverified")
+        if not (current := active(db, row)):
+            return
+        changed = isinstance(exc, DestinationChanged)
+        step = current["step"] if "step" in current.keys() else None
+        if current["state"] == "dispatching" or changed:
+            if current["job_id"] and not changed:
+                # 重试的回执丢了。按原任务号读回，节点仍报失败时再由用户重试。
+                return update(db, current, "running")
+            # 解析是同步读取，节点不建任务，可以放心重做。
+            reason = ("destination_changed" if changed else
+                      "resolve_interrupted" if step in ("resolve", "refresh") else "submission_unknown")
+            update(db, current, "failed", reason=reason, retryable=True)
+            tried = db.execute(f"""SELECT count(*) FROM {table} WHERE run_id=? AND reason IN
+                ('submission_unknown','resolve_interrupted','destination_changed')""", (row["run_id"],)).fetchone()[0]
+            if tried <= RESENDS:
+                again(db, current)
+            elif step == "read_images":
+                # 图片文字是附加内容，读不了不耽误正文入库。
+                update(db, current, "publishing")
+            return
+        storage = current["reason"] in ("insufficient_storage", "storage_unavailable")
+        full = (isinstance(exc, Rejected) and exc.status == 507
+                or getattr(exc, "sqlite_errorcode", None) == sqlite3.SQLITE_FULL
+                or getattr(exc, "errno", None) in (errno.ENOSPC, errno.EDQUOT))
+        if full or isinstance(exc, (sqlite3.Error, OSError)):
+            failures = current["failures"] if storage else 0
+            reason = "insufficient_storage" if full else "storage_unavailable"
+            return update(db, current, current["state"], reason=reason,
+                          delay=min(300, 5 * 2 ** min(6, failures)), failures=failures + 1)
+        temporary = isinstance(exc, (httpx.TransportError, TemporaryRead))
+        failures = 0 if storage else current["failures"]
+        if temporary and failures < 4:
+            return update(db, current, current["state"], delay=2 ** failures, failures=failures + 1)
+        if temporary or isinstance(exc, NodeUnready):
+            # recovery 会在节点恢复后接着做。
+            return update(db, current, "waiting", reason="node_unverified")
+        if step == "read_images":
+            return update(db, current, "publishing")
+        update(db, current, "failed", reason="result_invalid", retryable=True)
 
 
 async def advance(inbox, row):

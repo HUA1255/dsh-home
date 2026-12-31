@@ -243,39 +243,26 @@ def test_cross_device_delivery_cannot_read_source_run(client, device, admin, ide
     assert approve(client, bearer(admin), run, device, device_id=second_id, target="work").status_code == 403
 
 
-@pytest.mark.parametrize("confirmed", [False, True])
-def test_expiry_is_visible_and_never_destroys_receipts_or_files(client, admin, monkeypatch, confirmed, tmp_path):
+def test_delivery_has_no_deadline(client, admin, monkeypatch):
     import time
-    from datetime import datetime
 
     from .test_inbox import confirm, intent, offers, upload
     from .test_pairing import approved, exchange
 
     now = int(time.time())
     monkeypatch.setattr(time, "time", lambda: now)
-    pair = exchange(client, approved(client, bearer(admin))).json()
-    user = bearer(pair["session"])
+    user = bearer(exchange(client, approved(client, bearer(admin))).json()["session"])
     form = intent(offers(client, user)[0])
     plan = client.post("/v1/plans", headers=user, json=form).json()
     assert confirm(client, user, plan).status_code == 200
     file = upload(client, user, plan).json()
     run = submit(client, user, {**form, "input": file, "plan_id": plan["plan_id"], "request_id": "r"}).json()
     original = result(client, user, run).json()
-    if confirmed:
-        receipt = ack(client, user, original).json()
-    now += 7 * 86400
-    assert datetime.fromisoformat(original["expires_at"]).timestamp() == now
-    [item] = listed(client, user)
-    assert item["status"] == ("acknowledged" if confirmed else "expired")
-    for response in [result(client, user, run), claim(client, user, original),
-                     client.get(content(original), headers=user)]:
-        assert response.status_code == 410 and response.json()["code"] == "ARTIFACT_EXPIRED"
-    replay = ack(client, user, original)
-    if confirmed:
-        assert replay.json() == receipt
-    else:
-        assert replay.status_code == 410
-    assert (tmp_path / "home.sqlite3.inbox" / file["file_id"]).read_bytes() == b"original"
+    now += 400 * 86400
+    assert listed(client, user)[0]["status"] == "pending"
+    assert claim(client, user, original).json() == original
+    assert client.get(content(original), headers=user).content == b"original"
+    assert ack(client, user, original).status_code == 200
 
 
 def test_listing_accepts_full_target_identifier_but_no_ambiguous_scope(client, device, admin, identities, run):

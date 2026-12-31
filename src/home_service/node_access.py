@@ -57,7 +57,7 @@ def headers(mode, token):
 _ID = r"[A-Za-z0-9_-]{1,128}"
 _JOB = rf"/v1/jobs/{_ID}"
 _READ = {
-    "beebox": re.compile(rf"/v1/(health|models|capabilities)|{_JOB}(/result|/exports/(md|srt))?"),
+    "beebox": re.compile(rf"/v1/(health|models|capabilities|jobs)|{_JOB}(/result|/exports/(md|srt))?"),
     "brew": re.compile(rf"/v1/(permissions|capabilities)|{_JOB}(/result|/files(/{_ID}/content)?)?"),
 }
 _WRITE = {
@@ -111,6 +111,7 @@ def connect(slot, *, on_denied=None):
                 if site_restricted(response):
                     return
             await on_denied(slot)
+            raise registry.NodeUnready
 
     client = httpx.AsyncClient(
         base_url=slot.url, headers=auth, trust_env=False, follow_redirects=False, timeout=httpx.Timeout(15, write=300),
