@@ -185,6 +185,7 @@ def join(db, inbox, row):
     identity = checked_page(url, original)
     source = dict(kind="link.url", url=url, platform=original["platform"], canonical_url=original["canonical_url"],
                   work_id=identity, image_count=0, title=original.get("title") or "", author=original.get("author") or "",
+                  published_at=article.published(original),
                   verified=True, content_kind=original["kind"], media_work_id=None, collection_url=None)
     files, media, missing = {}, {}, []
     if original["kind"] != "video":

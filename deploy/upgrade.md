@@ -36,7 +36,7 @@
 |---|---|
 | `/v1/history?offset=0&limit=50` | 按创建时间、编号倒序。每页 1 至 100 项，返回 `items` 和下一页 `next_offset`，末页为 null。每项有 `id`、`kind`（recording、video、note）、`title`、`created_at` 和 `has_audio`。后者只表示记录类型允许尝试下载。 |
 | `/v1/history/{id}` | 列表字段及 `markdown`、`srt`、`summary`、`note_text` 和 `image_text`。缺失字段为 null，混合笔记可同时含文字稿和图文。客户端按不可信文本显示，禁止自动加载外部资源。 |
-| `/v1/history/{id}/audio` | 仅录音，`application/octet-stream`，最多 500 MiB。按 `Content-Length` 核对完整性，遇中断丢弃残缺副本。旧记录无可信原件摘要时，长度无法证明内容相同。 |
+| `/v1/history/{id}/audio` | 仅录音，`application/octet-stream`，最多 500 MiB，支持单个 `Range` 区间。按 `Content-Length` 核对完整性，遇中断丢弃残缺副本。旧记录无可信原件摘要时，长度无法证明内容相同。 |
 
 原件沿用 `HOME_WEBDAV_URL`、`HOME_WEBDAV_USER`、`HOME_WEBDAV_PASSWORD` 和 `HOME_WEBDAV_ROOT`（默认“录音原件”）。从原子目录 `<编号>/<文件名>` 只发 GET，须返回 200 和准确长度。保留至少一份最大文件大小的临时空间。未启用 WebDAV 的本地部署可显式设置 `HOME_ORIGINALS_DIR` 为旧原件目录的绝对路径。确保目录及父目录受保护，目录和文件均不可用符号链接。WebDAV 失败不会回退到旧暂存。忽略数据库里的原件路径，禁止外部指定下载地址。
 

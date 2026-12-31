@@ -164,7 +164,8 @@ def test_wechat_without_models_or_voice_collects_submitted_url_once(node, admin,
         intent = approve(client, admin, beer)
         manifest, files = finish(client, beer, start(client, beer, intent))
         assert manifest["source"] == dict(intent["input"], platform="wechat", work_id=None, image_count=0,
-            canonical_url=node.resolved["canonical_url"], title="一篇公众号文章", author="某某公众号")
+            canonical_url=node.resolved["canonical_url"], title="一篇公众号文章", author="某某公众号",
+            published_at="2026-12-01T08:00:00+08:00")
         assert manifest["missing"] == []
         assert files == {"article.md": "整篇文字".encode()}
         assert [c for c in node.calls if c[1]] == [

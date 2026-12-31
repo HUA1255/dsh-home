@@ -149,6 +149,8 @@ def test_local_audio_is_read_only_and_confined_to_explicit_directory(authorized,
             assert result.headers["content-length"] == "5"
             assert result.headers["content-type"] == "application/octet-stream"
             assert "private" not in str(result.headers)
+            part = client.get(AUDIO, headers=authorized | {"range": "bytes=1-2"})
+            assert (part.status_code, part.content, part.headers["content-range"]) == (206, b"ud", "bytes 1-2/5")
     secret = tmp_path / "secret"
     secret.write_bytes(b"secret")
     original.unlink()

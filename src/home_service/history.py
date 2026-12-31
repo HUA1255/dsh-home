@@ -87,6 +87,7 @@ def mount_history(device, inbox):
         dav = WebDAV.load()
     except ValueError:
         dav = local = None  # 配置异常不能降级为读本地文件。
+    remote = originals.RemoteCopy()
     router = APIRouter(route_class=InboxRoute)
 
     @router.get("/history")
@@ -112,6 +113,7 @@ def mount_history(device, inbox):
     @router.get("/history/{record_id}/audio")
     def audio(request: Request, record_id: str):
         principal = request.state.principal
+        requested = request.headers.get("range")
 
         def recheck():
             with authorized(inbox.store, owner, principal):
@@ -124,9 +126,12 @@ def mount_history(device, inbox):
             if dav and not inbox.guard.independent_token(dav.password.strip(), "HOME_WEBDAV_PASSWORD", db=db):
                 raise Rejected(503, "HISTORY_UNAVAILABLE")
         if dav:
-            stream = originals.remote_audio(dav, row["id"], row["filename"], recheck)
+            def load():
+                return originals.remote_audio(dav, row["id"], row["filename"], recheck)
+
+            stream = remote.open((row["id"], row["filename"]), load) if requested else load()
         else:
             stream = originals.local_audio(local, row["id"], row["filename"])
-        return originals.download(stream, recheck)
+        return originals.download(stream, recheck, requested=requested)
 
     device.include_router(router)
