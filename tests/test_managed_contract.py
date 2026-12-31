@@ -157,8 +157,7 @@ class Pairing:
     def issue(self):
         self.generation += 1
         return 200, {"home_id": "home-01", "device_id": "d1", "app": "beer",
-                     "expires_in_seconds": 900, "refresh_expires_in_seconds": 2592000,
-                     "session": f"session-{self.generation}", "refresh": f"refresh-{self.generation}"}
+                     "session": f"session-{self.generation}"}
 
     def apply(self, req, seconds):
         path, actor = req["path"], req["as"]
@@ -188,10 +187,6 @@ class Pairing:
                     return self.issue()
                 return {"pending": (409, error("PENDING", True)), "denied": (403, error("DENIED")),
                         "claimed": (409, error("ALREADY_CLAIMED"))}[self.state]
-            case "POST", "/v1/sessions/refresh":
-                if self.state == "claimed" and actor == f"refresh-{self.generation}":
-                    return self.issue()
-                return 401, error("UNAUTHORIZED")
             case "POST", "/admin/v1/devices/d1/revoke":
                 self.state = "revoked"
             case "GET", "/v1/capabilities" if self.state == "revoked":

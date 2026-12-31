@@ -267,8 +267,6 @@ def test_expiry_is_visible_and_never_destroys_receipts_or_files(client, admin, m
         receipt = ack(client, user, original).json()
     now += 7 * 86400
     assert datetime.fromisoformat(original["expires_at"]).timestamp() == now
-    refresh = client.post("/v1/sessions/refresh", headers=bearer(pair["refresh"])).json()
-    user = bearer(refresh["session"])
     [item] = listed(client, user)
     assert item["status"] == ("acknowledged" if confirmed else "expired")
     for response in [result(client, user, run), claim(client, user, original),

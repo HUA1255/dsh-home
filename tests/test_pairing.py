@@ -33,7 +33,6 @@ def api(store):
 
 START = "/v1/pairings"
 LIST = "/admin/v1/pairings"
-REFRESH = "/v1/sessions/refresh"
 DEVICE = {"app": "beer", "device": "测试电脑"}
 
 
@@ -163,42 +162,45 @@ def test_concurrent_claim_once_uses_only_admin_grant(api, store, admin):
         if result.status_code == 409:
             assert result.json() == {"code": "ALREADY_CLAIMED", "retryable": False}
     issued = next(r.json() for r in results if r.status_code == 200)
-    assert len({issued["session"], issued["refresh"], p["proof"]}) == 3
+    assert issued["session"] != p["proof"] and len(issued["session"]) >= 48
     assert issued["home_id"] == store.home_id and issued["app"] == "beer"
     session = bearer(issued["session"])
     identity = api.get("/v1/identity", headers=session)
     assert identity.json() == {"role": "device", "app": "beer", "targets": ["work"],
                                "home_id": store.home_id, "device_id": issued["device_id"]}
-    for token in (issued["refresh"], p["proof"]):
-        assert api.get("/v1/identity", headers=bearer(token)).status_code == 401
+    assert api.get("/v1/identity", headers=bearer(p["proof"])).status_code == 401
     assert api.post(decision_path(p), headers=session, json=approval(p)).status_code == 403
     assert api.get(LIST, headers=session).status_code == 403
 
 
-def test_refresh_after_session_expiry_preserves_access_and_rejects_stale_credentials(api, admin, store, monkeypatch):
+def test_pairing_lasts_until_admin_revokes(api, admin, store, monkeypatch):
     now = time.time()
     monkeypatch.setattr(time, "time", lambda: now)
     p = approved(api, admin)
-    a = exchange(api, p).json()
-    first = store.authenticate(a["session"])
-    store.bind(first, "run", "a", target="work")
-    for bad in (p["proof"], a["session"]):
-        assert api.post(REFRESH, headers=bearer(bad)).status_code == 401
-    now += 900
-    assert not store.authenticate(a["session"])
+    issued = exchange(api, p).json()
+    assert set(issued) == {"home_id", "device_id", "app", "session"}
+    store.bind(store.authenticate(issued["session"]), "run", "a", target="work")
+    now += 20 * 365 * 86400
     with TestClient(create_managed_app(), base_url="https://testserver") as other:
-        renewal = other.post(REFRESH, headers=bearer(a["refresh"]), json={"app": "other", "targets": ["secret"]})
-        assert renewal.status_code == 200
-        b = renewal.json()
-        assert b["device_id"] == a["device_id"] and b["app"] == a["app"]
-        assert b["session"] != a["session"] and b["refresh"] != a["refresh"]
-        current = store.authenticate(b["session"])
-        assert current.targets == ("work",) and store.can_access(current, "run", "a", target="work")
-        assert other.post(REFRESH, headers=bearer(b["refresh"])).status_code == 200
-        assert not store.authenticate(b["session"])
-    c = exchange(api, approved(api, admin)).json()
-    now += 30 * 86400
-    assert api.post(REFRESH, headers=bearer(c["refresh"])).status_code == 401
+        assert other.get("/v1/identity", headers=bearer(issued["session"])).status_code == 200
+        assert store.can_access(store.authenticate(issued["session"]), "run", "a", target="work")
+        device, = other.get(LIST, headers=admin).json()["devices"]
+        assert device["state"] == "active"
+        assert other.post(f"/admin/v1/devices/{issued['device_id']}/revoke", headers=admin).status_code == 200
+        assert other.get("/v1/identity", headers=bearer(issued["session"])).status_code == 401
+
+
+def test_expired_session_from_old_version_needs_new_pairing(api, admin, store):
+    issued = exchange(api, approved(api, admin)).json()
+    with store.transaction() as db:
+        db.execute("UPDATE home_devices SET expires_at=?", (time.time() - 1,))
+        db.execute("UPDATE home_installations SET refresh_digest=x'00'")
+    assert not store.authenticate(issued["session"])
+    device, = api.get(LIST, headers=admin).json()["devices"]
+    assert device["state"] == "expired"
+    api.post(f"/admin/v1/devices/{issued['device_id']}/revoke", headers=admin)
+    with store.transaction(write=False) as db:
+        assert db.execute("SELECT refresh_digest FROM home_installations").fetchone()[0] is None
 
 
 def test_admin_revocation_blocks_both_tokens_and_preserves_run_disposition(api, admin, store):
@@ -215,100 +217,17 @@ def test_admin_revocation_blocks_both_tokens_and_preserves_run_disposition(api, 
     with TestClient(create_managed_app(), base_url="https://testserver") as other:
         for url in ("/v1/identity", "/v1/capabilities"):
             assert other.get(url, headers=bearer(a["session"])).status_code == 401
-        assert other.post(REFRESH, headers=bearer(a["refresh"])).status_code == 401
         assert not store.can_access(caller, "artifact", "private", target="work")
         with pytest.raises(PermissionError):
             store.bind(caller, "run", "late", target="work")
         assert store.authenticate(b["session"]) is not None
         report = other.get(LIST, headers=admin)
-        assert all(token not in report.text for token in (b["session"], b["refresh"], a["session"], a["refresh"]))
+        assert all(token not in report.text for token in (b["session"], a["session"]))
         assert {d["device_id"]: d["state"] for d in report.json()["devices"]} == {
             a["device_id"]: "revoked", b["device_id"]: "active"}
         task, = report.json()["dispositions"]
         assert task["device_id"] == a["device_id"] and task["run_id"] == "affected"
         assert task["reason"] == "admin" and task["state"] == "review_required" and task["revoked_at"] > 0
-
-
-def test_refresh_race_revokes_compromised_installation(api, admin, store):
-    a = exchange(api, approved(api, admin)).json()
-    with ThreadPoolExecutor(2) as pool:
-        results = list(pool.map(lambda _: api.post(REFRESH, headers=bearer(a["refresh"])), range(2)))
-    assert sorted(r.status_code for r in results) == [200, 401]
-    b = next(r.json() for r in results if r.status_code == 200)
-    assert not store.authenticate(b["session"])
-    assert api.post(REFRESH, headers=bearer(b["refresh"])).status_code == 401
-    device, = api.get(LIST, headers=admin).json()["devices"]
-    assert device["state"] == "revoked" and device["reason"] == "refresh_replay"
-
-
-RENEWAL = "r" * 43
-
-
-def renew(api, token, key=RENEWAL):
-    return api.post(REFRESH, headers=bearer(token) | {"Idempotency-Key": key})
-
-
-def test_lost_renewal_reply_can_be_retried_with_same_key(api, admin, store, monkeypatch):
-    now = time.time()
-    monkeypatch.setattr(time, "time", lambda: now)
-    a = exchange(api, approved(api, admin)).json()
-    b = renew(api, a["refresh"]).json()
-    now += 7200
-    assert not store.authenticate(b["session"])
-    with TestClient(create_managed_app(), base_url="https://testserver") as other:
-        # 迟到或并发的同一请求也得到同一组凭据，不会让已收到的那组失效。
-        with ThreadPoolExecutor(4) as pool:
-            results = list(pool.map(lambda _: renew(other, a["refresh"]), range(4)))
-        assert [r.status_code for r in results] == [200] * 4
-        assert all(r.json() == b for r in results)
-        assert store.authenticate(b["session"]).device_id == a["device_id"]
-        c = renew(other, b["refresh"], "s" * 43).json()
-    assert len({t[k] for t in (a, b, c) for k in ("session", "refresh")}) == 6
-    assert store.authenticate(c["session"]) and not store.authenticate(b["session"])
-
-
-@pytest.mark.parametrize("case", ["other key", "no key", "already rotated"])
-def test_spent_refresh_without_matching_pending_renewal_still_revokes(api, admin, store, case):
-    a = exchange(api, approved(api, admin)).json()
-    b = renew(api, a["refresh"]).json()
-    if case == "already rotated":
-        b = renew(api, b["refresh"], "s" * 43).json()
-    retry = (api.post(REFRESH, headers=bearer(a["refresh"])) if case == "no key"
-             else renew(api, a["refresh"], "x" * 43 if case == "other key" else RENEWAL))
-    assert retry.status_code == 401
-    assert not store.authenticate(b["session"])
-    device, = api.get(LIST, headers=admin).json()["devices"]
-    assert device["reason"] == "refresh_replay"
-
-
-def test_revoked_device_cannot_retry_renewal(api, admin, store):
-    a = exchange(api, approved(api, admin)).json()
-    b = renew(api, a["refresh"]).json()
-    api.post(f"/admin/v1/devices/{a['device_id']}/revoke", headers=admin)
-    assert renew(api, a["refresh"]).status_code == 401
-    assert not store.authenticate(b["session"])
-
-
-def test_malformed_renewal_key_is_rejected_without_spending_token(api, admin):
-    a = exchange(api, approved(api, admin)).json()
-    for bad in ("", "short", "r" * 44, "~" * 43):
-        assert renew(api, a["refresh"], bad).status_code == 400
-    twice = [*bearer(a["refresh"]).items(), ("Idempotency-Key", RENEWAL), ("Idempotency-Key", RENEWAL)]
-    assert api.post(REFRESH, headers=twice).status_code == 400
-    assert renew(api, a["refresh"]).status_code == 200
-
-
-def test_refresh_bursts_back_off_without_spending_token(api, admin, monkeypatch):
-    now = time.time()
-    monkeypatch.setattr(time, "time", lambda: now)
-    issued = exchange(api, approved(api, admin)).json()
-    for _ in range(5):
-        issued = api.post(REFRESH, headers=bearer(issued["refresh"])).json()
-    headers = bearer(issued["refresh"])
-    response = api.post(REFRESH, headers=headers)
-    assert response.status_code == 429 and response.headers["retry-after"] == "60"
-    now += 60
-    assert api.post(REFRESH, headers=headers).status_code == 200
 
 
 def test_no_store_and_exact_https_routes_for_unauthorized_or_ambiguous_requests(api, admin):
@@ -320,9 +239,7 @@ def test_no_store_and_exact_https_routes_for_unauthorized_or_ambiguous_requests(
         api.get("/v1/identity", headers=proof), api.post(path + "/extra", headers=proof),
         api.post("http://testserver" + path, headers=proof),
         api.post(path, headers=list(proof.items()) * 2),
-        api.post(REFRESH, headers=proof),
-        api.post("http://testserver" + REFRESH, headers=proof),
-        api.post(REFRESH + "/extra", headers=proof),
+        api.post("/v1/sessions/refresh", headers=proof),
         api.get("/admin/v1/pairings"),
     ):
         assert result.status_code in (401, 403)
@@ -389,26 +306,11 @@ def test_duplicate_content_type_cannot_start_or_approve_a_pairing(api, admin):
     assert exchange(api, p).json()["code"] == "PENDING"
 
 
-def test_claim_and_renewal_issue_distinct_long_tokens_with_v1_lifetimes(api, admin):
-    first = exchange(api, approved(api, admin)).json()
-    next_pair = api.post(REFRESH, headers=bearer(first["refresh"])).json()
-    credentials = set()
-    for pair in (first, next_pair):
-        assert pair["expires_in_seconds"] == 900
-        assert pair["refresh_expires_in_seconds"] == 2592000
-        for key in ("session", "refresh"):
-            length = len(pair[key])
-            assert length >= 48
-            credentials.add(pair[key])
-    assert len(credentials) == 4
-
-
 def test_other_devices_credentials_cannot_be_published_by_pairing(api, admin, tmp_path):
     first = exchange(api, approved(api, admin)).json()
-    rotated = api.post(REFRESH, headers=bearer(first["refresh"])).json()
     other = start(api)
     applicant = start(api)
-    secrets = [first["session"], first["refresh"], rotated["session"], rotated["refresh"], other["proof"]]
+    secrets = [first["session"], other["proof"]]
     for value in secrets:
         embedded = "x-" + value + "-x"
         for extra in ({"device": "电脑 " + embedded}, {"app": embedded}, {"requested_targets": [embedded]}):
@@ -453,8 +355,7 @@ def test_audit_keeps_only_committed_decisions_after_request_cleanup(api, admin, 
     ]
 
 
-@pytest.mark.parametrize("actor", ["admin", "system"])
-def test_audit_links_claim_to_first_revocation_only(api, admin, store, actor, monkeypatch):
+def test_audit_links_claim_to_first_revocation_only(api, admin, store, monkeypatch):
     now = time.time()
     monkeypatch.setattr(time, "time", lambda: now)
     request = approved(api, admin)
@@ -463,10 +364,6 @@ def test_audit_links_claim_to_first_revocation_only(api, admin, store, actor, mo
     device = issued["device_id"]
     now += 3600
     start(api)
-    if actor == "system":
-        proof = bearer(issued["refresh"])
-        assert api.post(REFRESH, headers=proof).status_code == 200
-        assert api.post(REFRESH, headers=proof).status_code == 401
     path = f"/admin/v1/devices/{device}/revoke"
     for _ in range(2):
         assert api.post(path, headers=admin).status_code == 200
@@ -474,7 +371,7 @@ def test_audit_links_claim_to_first_revocation_only(api, admin, store, actor, mo
     assert [(e["actor"], e["action"], e["result"], e["pairing_id"], e["device_id"]) for e in events] == [
         ("admin", "approve", "approved", request["pairing_id"], None),
         ("applicant", "claim", "claimed", request["pairing_id"], device),
-        (actor, "revoke" if actor == "admin" else "refresh_replay", "revoked", request["pairing_id"], device),
+        ("admin", "revoke", "revoked", request["pairing_id"], device),
     ]
     assert events[-1]["occurred_at"] == now
 

@@ -34,7 +34,7 @@ uv sync --locked
 
 ## HTTP 接口
 
-- 管理员通过 `/manage/pairings` [批准、拒绝或撤销设备](deploy/pairing.md)。申请者凭申请证明领取一次会话和续期凭据。
+- 管理员通过 `/manage/pairings` [批准、拒绝或撤销设备](deploy/pairing.md)。申请者凭申请证明领取一次设备凭证，撤销前一直有效。
 - 管理员在 `/manage` [管理连接与应用授权](deploy/catalog.md)。设备通过 `GET /v1/capabilities` 获取自己的目录。
 - 用户逐次核对计划并确认。应用和目标可分别获准[原样收件](deploy/inbox.md)、[录音转写](deploy/transcription.md)、[会议纪要](deploy/minutes.md)、[图文保存](deploy/article.md)、[链接整理](deploy/mixed.md)、[视频链接转写](deploy/video.md)、[摘要](deploy/summary.md)和[研究短文](deploy/essay.md)。
 - 设备按[交付说明](deploy/delivery.md)下载、核验和确认。管理员从 `/manage/runs` 查看运行、待确认交付与通知结果。

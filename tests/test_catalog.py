@@ -342,7 +342,7 @@ def test_upgrade_keeps_old_credentials_working_but_out_of_public_fields(nodes, a
     import hashlib
     import secrets
 
-    from .test_pairing import DEVICE, LIST, REFRESH, START, approval, approved, decision_path, exchange, start
+    from .test_pairing import DEVICE, LIST, START, approval, approved, decision_path, exchange, start
 
     def old_token(length):
         return secrets.token_hex(24)[:length]
@@ -355,16 +355,14 @@ def test_upgrade_keeps_old_credentials_working_but_out_of_public_fields(nodes, a
         approve_voice(client, admin)
         old_device = exchange(client, approved(client, headers)).json()
         pending = approved(client, headers)
-    # 模拟旧库中已签发的 32 字节 urlsafe 及早期 OAuthLib 凭据，重启后仍可领取和轮换。
+    # 模拟旧库中已签发的 32 字节 urlsafe 及早期 OAuthLib 凭据，重启后仍可领取和使用。
     proof = old_token(43)
-    session, refresh = old_token(legacy_length), old_token(legacy_length)
+    session = old_token(legacy_length)
     with identities.transaction() as db:
         db.execute("UPDATE home_pairings SET proof_digest=? WHERE pairing_id=?",
                    (digest(proof), pending["pairing_id"]))
         db.execute("UPDATE home_devices SET session_digest=? WHERE device_id=?",
                    (digest(session), old_device["device_id"]))
-        db.execute("UPDATE home_installations SET refresh_digest=? WHERE device_id=?",
-                   (digest(refresh), old_device["device_id"]))
 
     with managed() as client:
         applicant = start(client)
@@ -381,16 +379,13 @@ def test_upgrade_keeps_old_credentials_working_but_out_of_public_fields(nodes, a
             for url in (LIST, ADMIN):
                 assert value not in client.get(url, headers=headers).text
 
-        for credential in (proof, session, refresh):
+        for credential in (proof, session):
             reject(credential)
         assert client.get(CATALOG, headers=bearer(session)).status_code == 200
         claimed = exchange(client, pending, proof).json()
-        renewed = client.post(REFRESH, headers=bearer(refresh)).json()
-        for credential in (refresh, applicant["proof"], claimed["session"], renewed["refresh"]):
+        for credential in (applicant["proof"], claimed["session"]):
             reject(credential)
-        assert client.get(CATALOG, headers=bearer(renewed["session"])).status_code == 200
-        assert client.post(REFRESH, headers=bearer(refresh)).status_code == 401
-        assert client.get(CATALOG, headers=bearer(renewed["session"])).status_code == 401
+        assert client.get(CATALOG, headers=bearer(claimed["session"])).status_code == 200
 
 
 def test_admin_audit_records_only_committed_changes_and_redacts_grant_fields(nodes, admin, identities):

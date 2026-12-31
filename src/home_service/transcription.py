@@ -172,8 +172,8 @@ def authorized(inbox, db, row):
 
 
 def device_allowed(db, row):
-    device = db.execute("""SELECT targets FROM home_devices d LEFT JOIN home_installations i USING(device_id)
-        WHERE d.device_id=? AND app=? AND d.expires_at>0 AND coalesce(i.refresh_until,d.expires_at)>?
+    device = db.execute("""SELECT targets FROM home_devices d
+        WHERE d.device_id=? AND app=? AND d.expires_at>?
         AND NOT EXISTS (SELECT 1 FROM home_revocations WHERE device_id=d.device_id)""",
         (row["device_id"], row["app"], time.time())).fetchone()
     targets = parse_device_targets(device["targets"]) if device else None

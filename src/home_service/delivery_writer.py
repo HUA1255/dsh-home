@@ -50,7 +50,7 @@ class DeliveryWriters:
                 db.execute("""INSERT INTO home_delivery_writer_cancellations (grant_id, target, device_id)
                     VALUES (?, ?, ?) ON CONFLICT DO NOTHING""", key)
             elif form.action == "acquire" and not grant:
-                # 撤销把 expires_at 设为 0。会话自然过期仍可续期，不允许其他设备抢占。
+                # 撤销把 expires_at 设为 0。没撤销的设备始终占用，不允许其他设备抢占。
                 db.execute("""UPDATE home_delivery_writers SET active=0 WHERE target=? AND active=1
                     AND device_id IN (SELECT device_id FROM home_devices WHERE expires_at=0)""",
                     (form.target,))

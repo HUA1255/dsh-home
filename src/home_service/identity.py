@@ -126,15 +126,14 @@ class IdentityStore:
         if not isinstance(targets, list) or any(not isinstance(value, str) or not value.strip()
                                                 for value in (app, *targets)):
             raise ValueError("应用和收件目标均需有效标识")
-        from .device_tokens import issue_device_tokens
+        from .device_tokens import NEVER, issue_token
 
-        issued = issue_device_tokens(refreshable=False)
-        token = issued["access_token"]
+        token = issue_token()
         with self._connect() as db:
             approved = db.execute(
                 """INSERT INTO home_devices(device_id, app, targets, session_digest, expires_at)
                    SELECT ?, ?, ?, ?, ? FROM home_identity WHERE admin_digest=?""",
-                (uuid.uuid4().hex, app, json.dumps(targets), _digest(token), time.time() + issued["expires_in"],
+                (uuid.uuid4().hex, app, json.dumps(targets), _digest(token), NEVER,
                  _digest(admin_token)),
             ).rowcount
             if not approved:
@@ -234,14 +233,14 @@ class CredentialGuard:
             return True
 
         # 旧版的 32 字节 urlsafe 和 OAuthLib 凭据没有保留前缀。只按有界输入
-        # 生成候选摘要并走索引，避免按设备数或已用续期记录数扫描。最长表单共 734 个窗口。
+        # 生成候选摘要并走索引，避免按设备数扫描。最长表单共 734 个窗口。
         candidates = {_digest(value[i:i + length])
                       for value in fields for length in (43, 48)
                       for i in range(len(value) - length + 1)}
         if not candidates:
             return False
         placeholders = ",".join(["(?)"] * len(candidates))
-        # 仅启用旧网关的数据库还没有配对表或续期记录。
+        # 仅启用旧网关的数据库还没有配对表。
         if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='home_pairings'").fetchone():
             return db.execute(f"""WITH candidates(value) AS (VALUES {placeholders})
                 SELECT 1 FROM candidates WHERE value IN (SELECT session_digest FROM home_devices)
@@ -249,8 +248,6 @@ class CredentialGuard:
         return db.execute(f"""WITH candidates(value) AS (VALUES {placeholders})
             SELECT 1 FROM candidates WHERE value IN (SELECT proof_digest FROM home_pairings)
                 OR value IN (SELECT session_digest FROM home_devices)
-                OR value IN (SELECT refresh_digest FROM home_installations)
-                OR value IN (SELECT digest FROM home_spent_refresh)
             LIMIT 1""", tuple(candidates)).fetchone() is not None
 
 

@@ -10,10 +10,7 @@
       "wrongProof",
       "claim",
       "replay",
-      "badRefresh",
-      "renew",
       "revoke",
-      "blockedRefresh",
       "blockedRead"
     ],
     "denied": ["start","deny","refused"],
@@ -64,7 +61,7 @@
       "request": {"as":"applicant","method":"POST","path":"/v1/pairings/p1/exchange"},
       "response": {
         "status": 200,
-        "body": {"home_id":"home-01","device_id":"d1","app":"beer","expires_in_seconds":900,"refresh_expires_in_seconds":2592000,"session":"session-1","refresh":"refresh-1"}
+        "body": {"home_id":"home-01","device_id":"d1","app":"beer","session":"session-1"}
       }
     },
     "replay": {
@@ -80,27 +77,12 @@
       "response": {"status":410,"body":{"code":"EXPIRED","retryable":false}},
       "elapsed_seconds": 300
     },
-    "badRefresh": {
-      "request": {"as":"other","method":"POST","path":"/v1/sessions/refresh"},
-      "response": {"status":401,"body":{"code":"UNAUTHORIZED","retryable":false}}
-    },
-    "renew": {
-      "request": {"as":"refresh-1","method":"POST","path":"/v1/sessions/refresh"},
-      "response": {
-        "status": 200,
-        "body": {"home_id":"home-01","device_id":"d1","app":"beer","expires_in_seconds":900,"refresh_expires_in_seconds":2592000,"session":"session-2","refresh":"refresh-2"}
-      }
-    },
     "revoke": {
       "request": {"as":"admin","method":"POST","path":"/admin/v1/devices/d1/revoke"},
       "response": {"status":200,"body":{"state":"revoked"}}
     },
-    "blockedRefresh": {
-      "request": {"as":"refresh-2","method":"POST","path":"/v1/sessions/refresh"},
-      "response": {"status":401,"body":{"code":"UNAUTHORIZED","retryable":false}}
-    },
     "blockedRead": {
-      "request": {"as":"session-2","method":"GET","path":"/v1/capabilities"},
+      "request": {"as":"session-1","method":"GET","path":"/v1/capabilities"},
       "response": {"status":401,"body":{"code":"UNAUTHORIZED","retryable":false}}
     }
   }

@@ -49,7 +49,7 @@
 
 数据接口仅接受 [HTTPS 和对应角色的 Bearer](identity.md)。管理员读取 `GET /admin/v1/connections`，返回 `connections` 数组。每项包含 `node`、`revision`、`state`、`health`、`grants` 和服务端判定是否允许新增授权的 `can_grant`，测试后另有 Unix 秒数 `tested_at`。原生测试后还可见 `instance_id`、`product_version`、`manifest_revision`、`capabilities`（含单项就绪、兼容性、审批和变更前摘要）、`removed`，冲突时有 `problem` 或 `conflict` 和可用的 `candidate`。BeeBox 的 `bound_jobs` 统计本实例待派、派发中和已派未完成的步骤，`waiting` 为待核对数量。健康值为 `unknown`、`healthy`、`failed` 或 `stale`。
 
-连接概览和设备目录都在[同一 SQLite 读事务](https://sqlite.org/lang_transaction.html#read_transactions_versus_write_transactions)中复核身份并读取授权。若开始读取时管理员凭据已轮换，或设备会话已撤销、过期或续期替换，旧凭据返回 401。此时即使目录请求带有 `If-None-Match` 也不返回 304 或 ETag。
+连接概览和设备目录都在[同一 SQLite 读事务](https://sqlite.org/lang_transaction.html#read_transactions_versus_write_transactions)中复核身份并读取授权。若开始读取时管理员凭据已轮换，或设备会话已撤销或过期，旧凭据返回 401。此时即使目录请求带有 `If-None-Match` 也不返回 304 或 ETag。
 
 管理员以 `POST /admin/v1/connections/{node}/{action}` 写入，正文为不超过 4096 字节的 `application/json`。只接受该项当前整数 `revision`，如 `{"revision":0}`。成功返回更新后的单项和递增版本。并发写入、状态不允许或版本不符返回 409，重新读取后核对。未知节点返回 404，字段错误返回 400，过大返回 413，媒体类型错误或重复的 `Content-Type` 返回 415。手动测试在取得连接探测锁后复核管理凭据，已轮换的旧请求返回 401，不向节点发起探测。网络探测在写事务外进行。取得 [SQLite 写锁](https://sqlite.org/lang_transaction.html#deferred_immediate_and_exclusive_transactions)后再次核验管理员、版本和状态。若外发后才轮换凭据，旧请求也返回 401，不能续期或恢复健康。原生节点返回的撤回、版本异常或核验失败仍由系统记录并停派。已移除的能力再次出现须重新审批。首次批准和恢复都要求此时距最近一次成功测试不足 90 秒。等锁期间测试过期返回 409，需重测。应用或目标含管理员、节点或设备凭据时返回 400，覆盖范围和旧版兼容见[配对说明](pairing.md)。
 
