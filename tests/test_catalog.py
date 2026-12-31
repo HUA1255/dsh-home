@@ -1,4 +1,4 @@
-"""在同一临时库上验证旧入口、HTTPS 管理和按设备发现。"""
+"""在同一临时库上验证 HTTPS 管理和按设备发现。"""
 
 import json
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -228,23 +228,13 @@ def test_replacing_secret_invalidates_all_grants_and_old_process(nodes, admin, b
             assert len(nodes[1]) == 1
 
 
-def test_pause_preserves_access_to_historical_tasks_only_on_legacy_service(
-        nodes, settings, start, monkeypatch):
-    from .conftest import upload
-
-    with start() as old:
-        recording = upload(old)
-        monkeypatch.setenv("HOME_DB_PATH", str(settings.db_path))
-        identities = IdentityStore(settings.db_path)
-        admin = identities.local_admin()
-        beer = bearer(identities.approve_device(admin, app="beer", targets=["work"]))
-        with managed() as client:
-            approve_voice(client, admin)
-            change(client, admin, "pause", 4)
-            assert old.get(f"/recordings/{recording}", headers=AUTH).status_code == 200
-            assert client.get(f"/recordings/{recording}", headers=beer).status_code == 404
-            for path, headers in [(ADMIN, bearer(admin)), (CATALOG, beer), ("/manage", AUTH)]:
-                assert old.get("https://testserver" + path, headers=headers).status_code == 404
+def test_pause_does_not_grant_historical_access(nodes, admin, beer):
+    with managed() as client:
+        approve_voice(client, admin)
+        change(client, admin, "pause", 4)
+        for headers in [AUTH, beer]:
+            assert client.get("/recordings/old", headers=headers).status_code == 404
+        assert client.get("/v1/history", headers=beer).status_code == 403
 
 
 def test_admin_page_is_https_only_and_has_no_embedded_data(nodes, admin):

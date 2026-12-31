@@ -82,3 +82,38 @@ def test_launch_agent_trusts_forwarded_https_only_from_loopback(identities):
             assert client.get(path, headers=headers).status_code == 403
             forwarded = {**headers, "X-Forwarded-Proto": "https"}
             assert client.get(path, headers=forwarded).status_code == expected
+
+
+def test_local_init_creates_private_managed_database_without_legacy_service(tmp_path, monkeypatch, capsys):
+    import sqlite3
+    import sys
+    from contextlib import closing
+    from home_service.admin import main
+
+    path = tmp_path / "new.sqlite3"
+    monkeypatch.setenv("HOME_DB_PATH", str(path))
+    monkeypatch.setattr(sys.stdout, "isatty", lambda: True)
+    main(["init", str(path)])
+    admin = capsys.readouterr().out.strip()
+    assert not path.stat().st_mode & 0o077
+    with TestClient(create_managed_app(), base_url="https://testserver") as client:
+        result = client.get("/admin/v1/identity", headers=bearer(admin))
+        assert result.json()["role"] == "admin"
+    with closing(sqlite3.connect(path)) as db:
+        tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    assert not tables.intersection({"recordings", "link_submissions", "essays"})
+
+
+def test_old_service_factory_and_legacy_write_routes_are_retired(identities):
+    import importlib
+
+    with TestClient(create_managed_app(), base_url="https://testserver") as client:
+        device = identities.approve_device(identities.local_admin(), app="beer", targets=["work"])
+        for headers in [AUTH, bearer(device)]:
+            for path in ["/links", "/videos", "/recordings", "/essays", "/recordings/old/retry",
+                         "/recordings/old/resummarize", "/recordings/old/stored", "/v1/links"]:
+                assert client.post(path, headers=headers).status_code in (401, 404)
+            assert client.delete("/recordings/old", headers=headers).status_code == 404
+            assert client.get("/links/requests/old", headers=headers).status_code == 404
+    with pytest.raises(ModuleNotFoundError):
+        importlib.import_module("home_service.app")

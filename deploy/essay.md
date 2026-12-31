@@ -1,6 +1,6 @@
 # 研究短文与内置模板管理
 
-独立[托管入口](identity.md)提供 `research.essay@1`。只使用原生 Brew 的一项短文能力，不授权独立搜索、网页采集或摘要。兼容入口的 `/essays`、旧表和结束后七天清理规则保持原样。托管调度器只处理新运行，不导入历史，不重新生成已有引用。
+独立[托管入口](identity.md)提供 `research.essay@1`。只使用原生 Brew 的一项短文能力，不授权独立搜索、网页采集或摘要。旧 `/essays` 入口和自动清理已停用，原表保留。托管调度器只处理新运行，不导入历史，不重新生成已有引用。
 
 ## 管理员接入
 
@@ -41,5 +41,5 @@
 - 请求可能送达但未可靠记录回执时，停在 `waiting / submission_unknown`，包括重试中断。先人工核对，不能凭旧失败状态补发。查状态和取结果前各自核对原实例和运行状态。实例或结果不符、无有效引用时停在 `waiting / node_unverified`，不发布部分交付。
 - 写入意图前的临时探测错误、原号读取的临时错误分别按 1、2、4、8 秒退避。仍失败时显示 `failed / probe_interrupted` 或 `failed / read_interrupted`。前者可手动重试派发前核验，后者手动重试仅续查原号。若续查发现原任务已失败且可重试，再次确认后才允许原号重跑。
 - 封存前核对正文和引用总字节数。空间不足或存储异常显示 `insufficient_storage` 或 `storage_unavailable`，从 5 秒开始退避，最长 300 秒。核对收件目录和数据库磁盘。恢复后重新读取原任务并一起封存正文和引用，不重新提交模型任务。
-- 在仓库根目录执行 `uv sync --frozen --offline` 及 `uv run --frozen --offline pytest -q tests/test_managed_essay.py tests/test_essays.py tests/test_operations.py`，再运行全量隔离测试。上线须另用批准材料验证真实检索、正文、引用、目标回执和重复请求。只保留脱敏证据。
+- 在仓库根目录执行 `uv sync --frozen --offline` 及 `uv run --frozen --offline pytest -q tests/test_managed_essay.py tests/test_operations.py`，再运行全量隔离测试。上线须另用批准材料验证真实检索、正文、引用、目标回执和重复请求。只保留脱敏证据。
 - 回退优先撤回模板并检查在途运行。回退服务版本前另行撤销相关操作授权，核对原号并备份一致数据库，保留能识别新运行的读取入口。旧版不理解模板撤回、`home_essay_attempts` 和 `home_essay_cancellations`，不能让它在含新运行的库上继续派发。

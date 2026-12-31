@@ -15,7 +15,7 @@
 
 ## 领取和确认
 
-先核对 home 实例、设备、应用、收件目标和当前设备授权。原样交付另需有效的[收件授权](inbox.md#启用与授权)。使用单个设备会话 Bearer，始终核对 TLS，禁止跟随重定向。只有列表接受查询参数。管理接口、旧服务和设备业务接口各用自己的凭据。
+先核对 home 实例、设备、应用、收件目标和当前设备授权。原样交付另需有效的[收件授权](inbox.md#启用与授权)。使用单个设备会话 Bearer，始终核对 TLS，禁止跟随重定向。只有列表接受查询参数。管理接口和设备业务接口各用自己的凭据。
 
 1. 原安装可用 `GET /v1/runs/{run_id}/result` 取原目标清单。也可以 `GET /v1/deliveries` 列举当前安装获准的交付，可选单个 `?target=work`。返回 `deliveries` 数组，每项包含 `run_id`、`delivery_id`、`target`、`manifest_version` 和 `status`。状态为 `pending`、`acknowledged` 或 `expired`。列表不会确认交付或写本地资料库。
 2. 按 `GET /v1/deliveries/{delivery_id}/result` 取指定目标的清单。核对编号、目标、版本和来源。下面使用收件说明中的合成字节，编号和时间为占位符。
@@ -100,6 +100,6 @@ home 在转写受理时固定目的地摘要，成功时登记待发记录。发
 
 托管进程启动时在同库增建 `home_original_deliveries`。原样收件的原目标在首次列举或读取清单时登记。转写的产物字节、`home_delivery_parts` 元数据、交付、通知意图和成功状态在同一事务封存。升级时只补登记已核验完成的转写成果，期限沿用成功尝试的原时间戳。以 [SQLite 写事务](https://sqlite.org/lang_transaction.html)串行登记归属、确认和管理员再交付。`approved_at` 为管理员明确再交付的 Unix 秒，原目标为空。产物归属写入 `home_resource_owners`，文件仍留在原私有收件目录。仅运行一个版本的托管进程，保持数据库和收件目录的一致备份。
 
-在仓库根目录运行 `uv sync --frozen --offline`、`uv run --frozen --offline pytest -q tests/test_delivery.py tests/test_delivery_writer.py tests/test_managed_transcription.py tests/test_transcript_delivery.py` 和 `uv run --frozen --offline pytest -q`。测试使用临时库、合成文件和模拟时间。部署后另按收件、列表、清单、下载、复读、确认顺序验证。检查另一设备在显式授权前后、复制到第二目标、重放回执、撤权、重启和到期，另验旧客户端仍可工作。转写另需经批准的真实短录音，提交后退出 Beer、暂停派单，完成后重启 home，再领取、核对文件、确认并重放回执。检查没有重复素材、重复派单或旧任务变化。在隔离的测试环境验证通知失败与受理未知。只记录脱敏结果，禁止记录凭据、私人内容、路径及下载数据。
+在仓库根目录运行 `uv sync --frozen --offline`、`uv run --frozen --offline pytest -q tests/test_delivery.py tests/test_delivery_writer.py tests/test_managed_transcription.py tests/test_transcript_delivery.py` 和 `uv run --frozen --offline pytest -q`。测试使用临时库、合成文件和模拟时间。部署后另按收件、列表、清单、下载、复读、确认顺序验证。检查另一设备在显式授权前后、复制到第二目标、重放回执、撤权、重启和到期，另验旧凭据无法确认交付。转写另需经批准的真实短录音，提交后退出 Beer、暂停派单，完成后重启 home，再领取、核对文件、确认并重放回执。检查没有重复素材、重复派单或旧任务变化。在隔离的测试环境验证通知失败与受理未知。只记录脱敏结果，禁止记录凭据、私人内容、路径及下载数据。
 
 回退前先在原设备停用自动领取并确认释放，无法释放时撤销原设备。保留写入资格表与失效编号，切回不支持该接口的版本后只用手动领取。恢复前在两个已获准设备上验证互斥、重启复核和撤销交接。停止新提交和管理员再交付，记录待确认项并核对回执和通知丢响应情况。停用托管通知，核对原件及转写成果的独立副本。按[收件回退](inbox.md#存储验证和回退)撤权、备份并切回原版本。仅支持原件交付的转写版本可读原样交付和转写进度，无法领取转写成果或处理托管通知。更早版本可能误识别转写输入，遵照[转写回退](transcription.md#验证和回退)隔离。保留新记录和原件，不删表、不恢复过时备份、不向旧队列重投。

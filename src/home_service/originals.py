@@ -1,177 +1,110 @@
-"""本地保存录音原件。启用 WebDAV 时本地仅作暂存。
+"""历史录音只按已核对的编号和单段文件名读取。忽略旧库中的绝对路径。"""
 
-分工：
-- `save()`：先写本地暂存，再 PUT 到 WebDAV。两步都成功才算上传成功。
-- `fetch()`：本地没有就从 WebDAV 拉回暂存（重试、播放时用）。
-- `drop()`：入库确认、删除失败录音后删掉本地暂存，原件只留在 NAS。
-"""
-
-import logging
-from pathlib import Path
-from urllib.parse import quote
+import os
+import re
+import stat
+import tempfile
+import time
+from contextlib import closing
 
 import httpx
+from fastapi.responses import StreamingResponse
 
-log = logging.getLogger(__name__)
+from .inbox import MAX_BYTES
+from .inbox_files import Rejected
 
-# WebDAV 的 MKCOL/DELETE 是同步语义，给足超时；PUT 大文件按 120 秒
-DEFAULT_TIMEOUT = httpx.Timeout(120.0, connect=5.0)
-
-
-class OriginalsError(Exception):
-    """原件在 NAS 上不可用（连不上、认证失败、没有权限）。"""
+CHUNK = 256 * 1024
 
 
-async def _file_chunks(path: Path, size: int = 1 << 20):
-    """按块读本地文件，供 httpx 流式上传，避免整段录音进内存。"""
-    with path.open("rb") as f:
-        while chunk := f.read(size):
-            yield chunk
+def safe_filename(name):
+    return (isinstance(name, str) and name.isprintable() and 0 < len(name.encode()) <= 255
+            and name not in (".", "..") and not re.search(r"[/\\]|%[a-fA-F0-9]{2}", name))
 
 
-class Originals:
-    def __init__(
-        self,
-        local_dir: Path,
-        base_url: str = "",
-        username: str = "",
-        password: str = "",
-        root: str = "录音原件",
-        client: httpx.AsyncClient | None = None,
-    ):
-        self._local = Path(local_dir)
-        self._base = base_url.rstrip("/")
-        self._root = root.strip("/") or "录音原件"
-        auth = (username, password) if username else None
-        # trust_env=False：NAS 在局域网，不该走 HTTP_PROXY/ALL_PROXY；
-        # 而且 代理注入的 NO_PROXY 里带 [::1]，httpx 解析会直接抛 InvalidURL。
-        self._client = client or httpx.AsyncClient(
-            timeout=DEFAULT_TIMEOUT, auth=auth, trust_env=False
-        )
-        self._owns_client = client is None
-
-    async def aclose(self) -> None:
-        if self._owns_client:
-            await self._client.aclose()
-
-    @property
-    def uses_webdav(self) -> bool:
-        return bool(self._base)
-
-    # ===== 路径 =====
-
-    def local_path(self, rec_id: str, filename: str) -> Path:
-        return self._local / rec_id / filename
-
-    def remote_path(self, rec_id: str, filename: str) -> str:
-        """原件在 NAS 上的相对路径，Beer 会写进素材条目。"""
-        return f"{self._root}/{rec_id}/{filename}"
-
-    def _url(self, path: str) -> str:
-        return f"{self._base}/{quote(path.strip('/'))}"
-
-    # ===== 健康 =====
-
-    async def healthy(self) -> bool:
-        """NAS 是否可写：PROPFIND 原件根目录，不存在就试着建。"""
-        if not self.uses_webdav:
-            return self._local.is_dir()
+def local_audio(root, record_id, name):
+    if not root or not os.path.isabs(root):
+        raise Rejected(404, "NOT_FOUND")
+    directory = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    try:
+        parent = os.open(root, directory)
         try:
-            r = await self._client.request(
-                "PROPFIND", self._url(self._root) + "/", headers={"Depth": "0"}
-            )
-            if r.status_code == 207:
-                return True
-            if r.status_code == 404:
-                return await self._ensure_dir(self._root)
-            log.warning("NAS 原件目录不可用：HTTP %s", r.status_code)
-            return False
-        except httpx.HTTPError as e:
-            log.warning("连不上 NAS：%s", e)
-            return False
+            folder = os.open(record_id, directory, dir_fd=parent)
+            try:
+                fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=folder)
+            finally:
+                os.close(folder)
+        finally:
+            os.close(parent)
+    except OSError:
+        raise Rejected(404, "NOT_FOUND") from None
+    return os.fdopen(fd, "rb")
 
-    async def _ensure_dir(self, path: str) -> bool:
-        """逐级 MKCOL；目录已存在时服务器回 405，也算成功。"""
-        parts = [p for p in path.split("/") if p]
-        for i in range(1, len(parts) + 1):
-            sub = "/".join(parts[:i])
-            r = await self._client.request("MKCOL", self._url(sub) + "/")
-            if r.status_code not in (201, 405):
-                log.warning("建 NAS 目录失败 %s：HTTP %s", sub, r.status_code)
-                return False
-        return True
 
-    # ===== 存取 =====
+def remote_audio(dav, record_id, name, recheck):
+    """先在匿名临时文件核对长度。禁止代理、重定向、解压及回写原件。"""
+    deadline = time.monotonic() + 120
+    request = httpx.Request("GET", dav.path(record_id + "/" + name),
+                            headers={"Accept-Encoding": "identity"},
+                            extensions={"timeout": httpx.Timeout(15, connect=5).as_dict()})
+    request = next(httpx.BasicAuth(dav.user, dav.password).auth_flow(request))
+    # 直接调用传输层，避免客户端请求日志记录存储路径和原始文件名。
+    output = tempfile.TemporaryFile()
+    try:
+        with httpx.HTTPTransport(trust_env=False) as transport, closing(transport.handle_request(request)) as response:
+            if response.status_code == 404:
+                raise Rejected(404, "NOT_FOUND")
+            length = response.headers.get("Content-Length", "")
+            if (response.status_code != 200 or response.headers.get("Content-Encoding", "identity") != "identity"
+                    or not re.fullmatch("[0-9]{1,10}", length) or not 0 < int(length) <= MAX_BYTES):
+                raise Rejected(503, "HISTORY_UNAVAILABLE")
+            remaining = int(length)
+            since_check = 0
+            for chunk in response.iter_raw():
+                remaining -= len(chunk)
+                if remaining < 0 or time.monotonic() > deadline:
+                    raise Rejected(503, "HISTORY_UNAVAILABLE")
+                since_check += len(chunk)
+                if since_check >= CHUNK:
+                    recheck()
+                    since_check = 0
+                output.write(chunk)
+            if remaining:
+                raise Rejected(503, "HISTORY_UNAVAILABLE")
+        output.seek(0)
+        return output
+    except (httpx.HTTPError, httpx.InvalidURL, OSError):
+        output.close()
+        raise Rejected(503, "HISTORY_UNAVAILABLE") from None
+    except BaseException:
+        output.close()
+        raise
 
-    async def save(self, rec_id: str, filename: str, chunks) -> Path:
-        """把上传流写进本地暂存，再推到 NAS。返回本地暂存路径。"""
-        local = self.local_path(rec_id, filename)
-        if self.uses_webdav:
-            local.parent.mkdir(parents=True, exist_ok=True)
-        else:
-            # 只配了本地目录时，目录不在就是「NAS 没挂载」，按原有语义报不可用
-            if not self._local.is_dir():
-                raise OriginalsError(f"录音原件路径不可用：{self._local}")
-            local.parent.mkdir()
-        try:
-            with local.open("wb") as out:
-                async for chunk in chunks:
-                    out.write(chunk)
-            if self.uses_webdav:
-                await self._put(local, rec_id, filename)
-        except OriginalsError:
-            self._discard(local.parent)
-            raise
-        except Exception:
-            self._discard(local.parent)
-            raise
-        return local
 
-    async def _put(self, local: Path, rec_id: str, filename: str) -> None:
-        if not await self._ensure_dir(f"{self._root}/{rec_id}"):
-            raise OriginalsError("NAS 上的原件目录建不出来")
-        size = local.stat().st_size
-        try:
-            # 流式上传，但显式给 Content-Length：部分 WebDAV 服务器不认 chunked
-            r = await self._client.put(
-                self._url(self.remote_path(rec_id, filename)),
-                content=_file_chunks(local),
-                headers={"Content-Type": "application/octet-stream", "Content-Length": str(size)},
-            )
-        except httpx.HTTPError as e:
-            raise OriginalsError(f"上传到 NAS 失败：{e}") from e
-        if r.status_code not in (200, 201, 204):
-            raise OriginalsError(f"上传到 NAS 失败：HTTP {r.status_code}")
+def download(stream, recheck):
+    try:
+        before = os.fstat(stream.fileno())
+        if not stat.S_ISREG(before.st_mode) or before.st_nlink > 1 or not 0 < before.st_size <= MAX_BYTES:
+            raise Rejected(404, "NOT_FOUND")
+        recheck()
+    except BaseException:
+        stream.close()
+        raise
 
-    async def fetch(self, rec_id: str, filename: str) -> Path:
-        """确保本地有原件：没有就从 NAS 拉回暂存目录。"""
-        local = self.local_path(rec_id, filename)
-        if local.is_file():
-            return local
-        if not self.uses_webdav:
-            raise OriginalsError(f"录音原件不在本地：{local}")
-        local.parent.mkdir(parents=True, exist_ok=True)
-        try:
-            async with self._client.stream("GET", self._url(self.remote_path(rec_id, filename))) as r:
-                if r.status_code != 200:
-                    raise OriginalsError(f"从 NAS 取原件失败：HTTP {r.status_code}")
-                with local.open("wb") as out:
-                    async for chunk in r.aiter_bytes(1 << 20):
-                        out.write(chunk)
-        except httpx.HTTPError as e:
-            raise OriginalsError(f"从 NAS 取原件失败：{e}") from e
-        return local
+    def chunks():
+        with closing(stream):
+            remaining = before.st_size
+            while remaining:
+                data = stream.read(min(remaining, CHUNK))
+                if not data or os.fstat(stream.fileno()).st_ctime_ns != before.st_ctime_ns:
+                    return
+                try:
+                    recheck()
+                except Rejected:
+                    return
+                remaining -= len(data)
+                yield data
 
-    async def drop(self, rec_id: str) -> None:
-        """删掉本地暂存（NAS 上的主副本不动）。
-
-        没配 WebDAV 时本地目录就是 NAS 挂载点，里面就是原件本身，不能删。
-        """
-        if not self.uses_webdav:
-            return
-        self._discard(self._local / rec_id)
-
-    def _discard(self, directory: Path) -> None:
-        import shutil
-
-        shutil.rmtree(directory, ignore_errors=True)
+    return StreamingResponse(chunks(), media_type="application/octet-stream", headers={
+        "Content-Length": str(before.st_size), "Content-Disposition": "attachment",
+        "X-Content-Type-Options": "nosniff",
+    })
