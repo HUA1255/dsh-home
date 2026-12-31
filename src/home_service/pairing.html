@@ -1,0 +1,193 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>设备配对 · home</title>
+<style nonce="__NONCE__">
+* {box-sizing:border-box}
+body {margin:0;background:#f4f6f4;color:#142e29;font:16px/1.6 system-ui,sans-serif}
+main {max-width:860px;padding:24px 16px 64px;margin:auto}
+header, .row {display:flex;flex-wrap:wrap;align-items:center;gap:10px}
+header {justify-content:space-between}
+h1,h2,h3,p {margin:0 0 .6rem}
+h2 {font-size:1.2rem;margin-top:1.6rem}
+p {color:#415751}
+a {color:#066757}
+article {background:white;padding:20px;border:1px solid #dce4df;border-radius:14px;margin-bottom:14px}
+article, #status {overflow-wrap:anywhere}
+button,input {font:inherit;border-radius:8px;min-height:44px;padding:8px 12px}
+input {width:100%;border:1px solid #9baea8;margin:4px 0 10px}
+button {background:#096654;color:white;border:none;cursor:pointer}
+.secondary {background:#e5efed;color:#164339}
+.danger {background:#972e2e}
+button:disabled {opacity:.55;cursor:wait}
+#status {margin-top:12px}
+</style>
+</head>
+<body>
+<main>
+<header><h1>设备配对</h1><a href="/manage">连接与应用授权</a><a href="/manage/runs">运行与交付</a></header>
+<article>
+<p>只在核实 home 地址和证书后输入管理员凭据。离开本页即清除。</p>
+<label id="login">管理员凭据<input id="token" type="password" autocomplete="off" spellcheck="false"></label>
+<div class="row"><button id="load">查看申请</button><button id="exit" class="secondary" hidden>退出管理</button></div>
+<div role="status" id="status"></div>
+</article>
+<section id="content"></section>
+</main>
+<script nonce="__NONCE__">
+'use strict';
+const byId = id => document.getElementById(id);
+const input = byId('token'), load = byId('load'), exit = byId('exit');
+const content = byId('content'), statusLine = byId('status');
+const endpoint = '/admin/v1/pairings';
+let token = '', active;
+
+function logout() {
+  active?.abort();
+  active = null;
+  token = input.value = statusLine.textContent = '';
+  content.replaceChildren();
+  byId('login').hidden = load.disabled = false;
+  exit.hidden = true;
+  load.textContent = '查看申请';
+}
+
+function node(parent, type, text = '') {
+  const el = document.createElement(type);
+  el.textContent = text;
+  parent.append(el);
+  return el;
+}
+
+function field(parent, label) {
+  const el = node(node(parent, 'label', label), 'input');
+  el.autocomplete = 'off';
+  el.spellcheck = false;
+  el.oninput = () => {
+    if (token && el.value.includes(token)) {
+      el.value = '';
+      statusLine.textContent = '请检查应用、核对码和授权目标。';
+    }
+  };
+  return el;
+}
+
+function action(parent, text, handler, danger = false) {
+  const button = node(parent, 'button', text);
+  if (danger) button.className = 'danger';
+  button.onclick = handler;
+}
+
+function render(data) {
+  content.replaceChildren();
+  node(content, 'p', '当前 home · ' + data.home_id);
+  node(content, 'h2', '配对申请');
+  node(content, 'p', '用途为建立设备身份、读取已授权的能力目录。配对不会自动授予业务操作、外发或自动写库权限。设备和应用名称由申请者填写，请在原设备上逐项核对。');
+  if (!data.requests.length) node(content, 'p', '没有有效申请。');
+  for (const p of data.requests) {
+    const card = node(content, 'article');
+    node(card, 'h3', p.device + ' · ' + p.app);
+    node(card, 'p', '来源 ' + p.source + ' · 核对码 ' + p.check_code + ' · 截止 ' + new Date((p.created_at + 300) * 1000).toLocaleTimeString());
+    node(card, 'p', '申请目标 ' + (p.requested_targets.join('、') || '未指定'));
+    if (p.state !== 'pending') {
+      node(card, 'p', p.state === 'approved' ? '已批准，等待设备领取。' : '已处理。');
+      continue;
+    }
+    const code = field(card, '输入设备显示的核对码（含短横线）');
+    const app = field(card, '确认应用标识');
+    const targets = field(card, '授权目标（英文逗号分隔，无目标请填“无”）');
+    const row = node(card, 'div');
+    row.className = 'row';
+    const path = endpoint + '/' + encodeURIComponent(p.pairing_id);
+    action(row, '批准配对', () => {
+      if ([app, targets, code].some(el => el.value.includes(token))) {
+        app.value = targets.value = code.value = '';
+        statusLine.textContent = '请检查应用、核对码和授权目标。';
+        return;
+      }
+      const value = targets.value.trim();
+      if (!value || app.value.trim() !== p.app || code.value.trim() !== p.check_code) {
+        statusLine.textContent = '请检查应用、核对码和授权目标。';
+        return;
+      }
+      const grants = value === '无' ? [] : value.split(',').map(t => t.trim());
+      if (confirm('已在原设备核对应用、核对码和授权目标，确认批准配对？')) {
+        update(path + '/approve', {app: app.value.trim(), check_code: code.value.trim(), targets: grants});
+      }
+    });
+    action(row, '拒绝', () => update(path + '/deny'), true);
+  }
+  node(content, 'h2', '已登记设备');
+  if (!data.devices.length) node(content, 'p', '尚无设备。');
+  for (const d of data.devices) {
+    const card = node(content, 'article');
+    node(card, 'h3', (d.device || '未命名设备') + ' · ' + d.app);
+    node(card, 'p', '设备编号 ' + d.device_id + ' · 目标 ' + (d.targets.join('、') || '无'));
+    if (d.state === 'revoked') {
+      node(card, 'p', d.reason === 'refresh_replay' ? '检测到重复续期，已撤销。' : '管理员已撤销。');
+    } else {
+      node(card, 'p', d.state === 'expired' ? '已过期' : '已授权');
+      action(card, '撤销设备', () => {
+        if (confirm('撤销后会话与续期立即失效。已下载副本无法收回。确认撤销？')) {
+          update('/admin/v1/devices/' + encodeURIComponent(d.device_id) + '/revoke');
+        }
+      }, true);
+    }
+  }
+  node(content, 'h2', '撤销后待核对的运行');
+  if (!data.dispositions.length) node(content, 'p', '没有待核对的运行。');
+  for (const run of data.dispositions) {
+    const card = node(content, 'article');
+    node(card, 'h3', '运行 ' + run.run_id);
+    node(card, 'p', '设备 ' + run.device_id + ' · 目标 ' + run.target + ' · ' + new Date(run.revoked_at * 1000).toLocaleString());
+    node(card, 'p', '已阻止原设备访问。请核对已外发的工作，重新交付需另行授权。');
+  }
+}
+
+async function update(path, body) {
+  if (active) return;
+  if (!token) token = input.value.trim();
+  input.value = '';
+  if (!token) {
+    statusLine.textContent = '请输入管理员凭据。';
+    return;
+  }
+  const controller = active = new AbortController();
+  load.disabled = true;
+  exit.hidden = false;
+  statusLine.textContent = '正在核对…';
+  content.replaceChildren();
+  const request = async (url, method, payload) => {
+    const res = await fetch(url, {method, signal: controller.signal, credentials:'omit',
+      cache:'no-store', redirect:'error', headers:{Authorization:'Bearer ' + token, 'Content-Type':'application/json'},
+      body:JSON.stringify(payload)});
+    if (!res.ok) throw res.status;
+    return res.json();
+  };
+  try {
+    if (path) await request(path, 'POST', body);
+    const data = await request(endpoint, 'GET');
+    if (active !== controller) return;
+    render(data);
+    byId('login').hidden = true;
+    load.textContent = '刷新列表';
+    statusLine.textContent = '已更新 · ' + new Date().toLocaleTimeString();
+  } catch (err) {
+    if (active !== controller) return;
+    logout();
+    statusLine.textContent = err === 401 ? '管理凭据无效。' : '无法确认结果，请重新登录并核对列表。';
+  } finally {
+    if (active === controller) {
+      active = null;
+      load.disabled = false;
+    }
+  }
+}
+load.onclick = () => update();
+exit.onclick = logout;
+window.addEventListener('pagehide', logout);
+</script>
+</body>
+</html>

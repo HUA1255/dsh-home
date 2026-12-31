@@ -1,0 +1,123 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>运行与交付 · home</title>
+<style nonce="__NONCE__">
+* {box-sizing:border-box}
+body {margin:0;background:#f4f6f4;color:#142e29;font:16px/1.6 system-ui,sans-serif}
+main {max-width:860px;padding:24px 16px 64px;margin:auto}
+header, .row {display:flex;flex-wrap:wrap;align-items:center;gap:10px}
+header {justify-content:space-between}
+h1,h2,h3,p {margin:0 0 .6rem}
+h2 {font-size:1.2rem;margin-top:1.6rem}
+p {color:#415751}
+a {color:#066757}
+article {background:white;padding:20px;border:1px solid #dce4df;border-radius:14px;margin-bottom:14px}
+article, #status {overflow-wrap:anywhere}
+button,input {font:inherit;border-radius:8px;min-height:44px;padding:8px 12px}
+input {width:100%;border:1px solid #9baea8;margin:4px 0 10px}
+button {background:#096654;color:white;border:none;cursor:pointer}
+.secondary {background:#e5efed;color:#164339}
+.danger {background:#972e2e}
+button:disabled {opacity:.55;cursor:wait}
+#status {margin-top:12px}
+</style>
+</head>
+<body>
+<main>
+<header><h1>运行与交付</h1><a href="/manage">连接与授权</a><a href="/manage/pairings">设备配对</a></header>
+<article>
+<p>此页只读。重试与取消由原设备发起。领取到期后保留原件和成果，等待人工核对。</p>
+<label id="login">管理员凭据<input id="token" type="password" autocomplete="off" spellcheck="false"></label>
+<div class="row">
+<button id="load">查看运行</button>
+<button id="exit" class="secondary" hidden>退出管理</button>
+</div>
+<div role="status" id="status"></div>
+</article>
+<section id="content"></section>
+</main>
+<script nonce="__NONCE__">
+'use strict';
+const byId = id => document.getElementById(id);
+const input = byId('token'), load = byId('load'), exit = byId('exit');
+const content = byId('content'), statusLine = byId('status');
+const labels = {
+  queued:'排队中', running:'处理中', waiting:'待核对', succeeded:'已完成', failed:'失败',
+  cancelled:'已取消', pending:'待确认', acknowledged:'已确认', expired:'已到期',
+  submission_unknown:'节点受理未知，请勿重投', remote_cancel_unavailable:'取消待核对',
+  upload_may_have_completed:'上传可能已完成', approval_required:'需重新核对授权',
+  transcription:'转写', summary:'摘要', summary_failed:'摘要失败',
+  transcription_failed:'转写失败', node_unverified:'节点或成果未通过核验'
+};
+const when = seconds => new Date(seconds * 1000).toLocaleString('zh-CN', {hour12:false});
+function render(run) {
+  const card = document.createElement('article');
+  function line(tag, value) {
+    const node = document.createElement(tag);
+    node.textContent = value;
+    card.append(node);
+  }
+  const kind = {'inbox.store':'原样收件', 'audio.transcribe':'录音转写', 'meeting.minutes':'会议纪要'}[run.operation] || run.operation;
+  line('h3', [kind, labels[run.status], when(run.accepted_at)].join(' · '));
+  line('p', [run.app, run.target, run.run_id].join(' · '));
+  if (run.attempt) {
+    line('p', [labels[run.step] || run.step, '第 ' + run.attempt + ' 次尝试', run.retryable && '可申请重试',
+      run.cancel_requested_at && '已请求取消', labels[run.reason]].filter(Boolean).join(' · '));
+  }
+  if (run.notification) {
+    const notices = {disabled:'未启用', waiting:'等待成果', pending:'等待发送', sending:'发送中',
+      accepted:'发信服务已接收', failed:'发送失败', unknown:'发送结果待核对', blocked:'配置或授权不符'};
+    line('p', '通知 · ' + notices[run.notification]);
+  }
+  for (const item of run.deliveries) {
+    line('strong', [item.target, labels[item.status], item.revoked && '设备已撤销'].filter(Boolean).join(' · '));
+    line('p', '领取截止 ' + when(item.expires_at) + ' · 设备 ' + item.device_id);
+    if (item.delivery_id) line('p', '交付 ' + item.delivery_id + ' · v' + item.manifest_version);
+  }
+  return card;
+}
+let token = '', active;
+function clear() {
+  active?.abort();
+  active = null;
+  input.value = token = statusLine.textContent = '';
+  content.replaceChildren();
+  load.disabled = byId('login').hidden = false;
+  exit.hidden = true;
+  load.textContent = '查看运行';
+}
+exit.onclick = clear;
+window.addEventListener('pagehide', clear);
+load.onclick = async () => {
+  token ||= input.value.trim();
+  input.value = '';
+  if (!token) return;
+  const request = active = new AbortController();
+  load.disabled = byId('login').hidden = true;
+  exit.hidden = false;
+  statusLine.textContent = '正在核对…';
+  content.replaceChildren();
+  try {
+    const response = await fetch('/admin/v1/runs', {
+      headers:{Authorization:'Bearer ' + token}, cache:'no-store', redirect:'error',
+      credentials:'omit', signal:request.signal
+    });
+    if (!response.ok) throw Error();
+    const {runs} = await response.json();
+    if (active !== request) return;
+    content.replaceChildren(...runs.map(render));
+    load.textContent = '刷新状态';
+    load.disabled = false;
+    statusLine.textContent = '共 ' + runs.length + ' 条运行';
+  } catch {
+    if (active !== request) return;
+    clear();
+    statusLine.textContent = '读取失败，请核对连接和管理员凭据。';
+  }
+};
+</script>
+</body>
+</html>
