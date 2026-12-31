@@ -1,1 +1,15 @@
+.venv/
+__pycache__/
+.pytest_cache/
+*.sqlite3
 .claude/worktrees/
+.DS_Store
+dist/
+.env
+.env.*
+*.env
+!*.env.example
+data/
+originals/
+*.sqlite3-*
+*.log

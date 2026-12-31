@@ -1,0 +1,26 @@
+name: Test Home
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      TZ: Asia/Shanghai
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v6
+        with:
+          version: '0.13.7'
+      - run: uv sync --locked
+      - run: uv run --locked --offline python -m unittest tests.test_managed_contract
+      - run: uv run --locked --offline pytest -q
+      - run: uv build
