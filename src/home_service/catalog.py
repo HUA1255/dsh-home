@@ -267,8 +267,7 @@ class Catalog:
             db.execute("BEGIN")
             if current_device(db, principal.session_digest) != principal:
                 return None
-            from .operations import offers
-            return self.voice_offers(db, principal) + inbox.offers(db, principal) + offers(db, inbox, principal)
+            return inbox.available(db, principal)
 
     @staticmethod
     def voice_grant_epoch(voice, app, target):
