@@ -63,7 +63,10 @@ class SummaryJob(managed_job.NodeJob):
 
     def request(self, inbox, row):
         bundle = load(inbox, row)
-        return {"kind": "summary", "type": json.loads(row["payload"])["options"].get("type"), **bundle.model_dump()}
+        # 节点不收空字段，录音通常没有作者。
+        background = {key: value for key, value in bundle.background.model_dump().items() if value.strip()}
+        return {"kind": "summary", "type": json.loads(row["payload"])["options"].get("type"),
+                "materials": bundle.model_dump()["materials"], **({"background": background} if background else {})}
 
     async def collect(self, row, read, path):
         response = await read(path + "/result")

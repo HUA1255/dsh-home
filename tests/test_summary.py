@@ -99,6 +99,17 @@ def test_materials_background_and_actual_type_are_preserved(writer, admin, beer,
     assert writer["bodies"] == [{"kind": "summary", "type": options.get("type"), **BUNDLE}]
 
 
+@pytest.mark.parametrize("background,sent", [
+    ({"title": "例会", "author": ""}, {"background": {"title": "例会"}}),
+    ({"title": " ", "author": ""}, {}),
+])
+def test_blank_background_is_not_sent_to_node(writer, admin, beer, background, sent):
+    with managed() as client:
+        run = start(client, admin, beer, json.dumps(BUNDLE | {"background": background}).encode())
+        until(client, beer, run, lambda r: r["status"] == "succeeded")
+    assert writer["bodies"] == [{"kind": "summary", "type": None, "materials": BUNDLE["materials"], **sent}]
+
+
 def test_large_material_is_not_limited_by_form_size(writer, admin, beer):
     text = "长" * 200_000
     with managed() as client:
