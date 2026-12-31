@@ -8,12 +8,11 @@ from pathlib import Path
 import httpx
 import pytest
 
-from .conftest import bearer
+from .conftest import bearer, business, revoke, stopped
 from .test_catalog import ADMIN, CATALOG, admin, approve_voice, beer, change, identities, managed
 from .test_inbox import confirm, submit, upload
 from .test_managed_transcription import intent, until, voice
 
-OPS = "/admin/v1/operations"
 NAME = "meeting.minutes"
 MODEL = "X-Brew-Summary-Model"
 
@@ -77,25 +76,13 @@ def setup_nodes(client, admin, beer):
     return intent(client, beer)
 
 
-def grant(client, admin):
-    view = client.get(OPS, headers=bearer(admin)).json()
-    offer = next(op for op in view["operations"] if op["operation"] == NAME)
-    body = dict(revision=view["revision"], operation=NAME, app="beer", target="work",
-                offer_digest=offer["offer_digest"])
-    assert client.post(OPS + "/grant", headers=bearer(admin), json=body).status_code == 200
-    return body
-
-
 def meeting(client, beer):
-    return next(op for op in client.get(CATALOG, headers=beer).json()["operations"] if op["id"] == NAME)
+    return next(op for op in business(client, beer) if op["id"] == NAME)
 
 
-def test_admin_reviews_model_and_grants_meeting_independently(brew, admin, beer):
+def test_paired_device_can_use_meeting_after_admin_reviews_model(brew, admin, beer):
     with managed() as client:
         setup_nodes(client, admin, beer)
-        assert client.get(OPS, headers=beer).status_code == 403
-        body = grant(client, admin)
-        assert client.post(OPS + "/grant", headers=bearer(admin), json=body).status_code == 409
         op = meeting(client, beer)
         assert op["delivery_targets"] == ["work"]
         assert op["required_outputs"] == ["transcript.md", "summary.md"]
@@ -107,7 +94,6 @@ def test_admin_reviews_model_and_grants_meeting_independently(brew, admin, beer)
 
 def prepare(client, admin, beer):
     form = setup_nodes(client, admin, beer)
-    grant(client, admin)
     form.update(operation=NAME, offer_revision=meeting(client, beer)["offer_revision"])
     plan = client.post("/v1/plans", headers=beer, json=form).json()
     assert plan["disclosures"] == meeting(client, beer)["data_use"]
@@ -128,7 +114,6 @@ def test_changed_destination_expires_plan_even_after_restoring_model(brew, admin
             assert intent(client, beer)["operation"] == "audio.transcribe"
         change(client, admin, "accept", 5, node="brew", capability="text.summarize")
         assert intent(client, beer)["operation"] == "audio.transcribe"
-        grant(client, admin)
         assert meeting(client, beer)["offer_revision"] != form["offer_revision"]
         assert upload(client, beer, plan).status_code == 409
         assert not brew["writes"]
@@ -148,7 +133,7 @@ def test_unknown_model_never_publishes_minutes_and_voice_remains(brew, admin, be
         view = client.get(ADMIN, headers=bearer(admin)).json()
         node = next(row for row in view["connections"] if row["node"] == "brew")
         assert "model" not in node["capabilities"][1]
-        assert not client.get(OPS, headers=bearer(admin)).json()["operations"]
+        assert [op["id"] for op in business(client, beer)] == ["audio.transcribe"]
         assert intent(client, beer)["operation"] == "audio.transcribe"
 
 
@@ -164,16 +149,13 @@ def start(client, admin, beer):
     return run
 
 
-def test_minutes_authorization_alone_cannot_dispatch_after_revoke(brew, voice, admin, beer):
+def test_summary_is_never_dispatched_after_device_revoked(brew, voice, admin, beer):
     with managed() as client:
         run = start(client, admin, beer)
-        change(client, admin, "revoke", 4, app="beer", target="work")
         until(client, beer, run, lambda r: "/v1/jobs" in voice.calls)
-        body = dict(operation=NAME, app="beer", target="work", revision=1)
-        assert client.post(OPS + "/revoke", headers=bearer(admin), json=body).status_code == 200
-        grant(client, admin)
+        revoke(client, admin, beer)
         voice.status = "succeeded"
-        result = until(client, beer, run, lambda r: r["status"] == "waiting")
+        result = stopped(client, admin, run)
         assert result["step"] == "summary" and result["reason"] == "approval_required"
         assert not brew["writes"]
 
@@ -268,10 +250,10 @@ def test_known_summary_survives_restart_without_resending_and_lists_missing_subt
     assert voice.calls.count("/v1/jobs") == 1 and brew["writes"] == ["/v1/jobs"]
 
 
-def test_management_shows_reviewed_destinations_and_operation_grants(admin):
+def test_management_has_no_per_operation_grants(admin):
     with managed() as client:
         page = client.get("/manage").text
-        assert "/admin/v1/operations" in page and "offer_digest" in page and "destination" in page
+        assert "/admin/v1/connections" in page and "/admin/v1/operations" not in page and "授权转写" not in page
         assert "尚未开放内容操作" not in page
         runs = client.get("/manage/runs").text
         assert "meeting.minutes" in runs and "summary_failed" in runs and "run.step" in runs
@@ -333,7 +315,7 @@ def test_pre_minutes_database_keeps_old_delivery_and_never_summarizes(voice, adm
     with identities.transaction() as db:
         db.execute("ALTER TABLE home_transcription_attempts DROP COLUMN step")
         db.execute("ALTER TABLE home_inbox_plans DROP COLUMN payload")
-        for table in ("home_operation_grants", "home_operation_audit", "home_operation_runs",
+        for table in ("home_operation_runs",
                       "home_publications", "home_minutes_transcripts"):
             db.execute(f"DROP TABLE {table}")
     with managed() as client:
@@ -392,11 +374,10 @@ def test_destination_rejection_invalidates_other_plans_even_if_next_probe_sees_o
         run = submit(client, beer, dict(form, plan_id=plan["plan_id"], input=file, request_id="first")).json()
         result = until(client, beer, run, lambda r: r["status"] == "waiting")
         assert result["reason"] == "approval_required"
-        assert [op["id"] for op in client.get(CATALOG, headers=beer).json()["operations"]] == ["audio.transcribe"]
+        assert [op["id"] for op in business(client, beer)] == ["audio.transcribe"]
         current = change(client, admin, "test", 4, node="brew")
         assert current["capabilities"][1]["approval"] == "pending"
         change(client, admin, "accept", 5, node="brew", capability="text.summarize")
-        grant(client, admin)
         assert meeting(client, beer)["offer_revision"] != form["offer_revision"]
         assert upload(client, beer, other, request_id="second").status_code == 409
         assert brew["writes"] == ["/v1/jobs"]
@@ -410,7 +391,6 @@ def test_late_rejection_does_not_revoke_fresh_approval_of_same_model(brew, voice
         until(client, beer, run, lambda _: bool(brew["writes"]))
         change(client, admin, "withdraw", 3, node="brew", capability="text.summarize")
         change(client, admin, "accept", 4, node="brew", capability="text.summarize")
-        grant(client, admin)
         current = meeting(client, beer)
         brew["block"] = False
         result = until(client, beer, run, lambda r: r["status"] == "waiting")
@@ -496,7 +476,7 @@ def test_upgrade_hides_unsafe_cached_models_before_another_probe(brew, admin, be
         cap.update(model=model, previous=dict(cap, model="sk-example-only"))
         db.execute("UPDATE home_connections SET snapshot=? WHERE node='brew'", (json.dumps(snapshot),))
     with managed() as client:
-        for path in (ADMIN, OPS):
+        for path in (ADMIN,):
             page = client.get(path, headers=bearer(admin)).text
             assert model not in page and "sk-example-only" not in page
         assert intent(client, beer)["operation"] == "audio.transcribe"

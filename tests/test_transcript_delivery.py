@@ -21,8 +21,6 @@ def test_new_delivery_requires_admin_and_approved_recipient_and_never_exposes_or
     with managed() as client:
         run = finished(client, admin, beer)
         first = result(client, beer, run).json()
-        assert approve(client, bearer(admin), run, receiver, target="archive").status_code == 403
-        change(client, admin, "grant", 4, app="beer", target="archive")
         assert approve(client, bearer(admin), run, wrong, target="archive").status_code == 403
         assert approve(client, beer, run, receiver, target="archive").status_code == 403
         assert listed(client, receiver) == []
@@ -42,9 +40,6 @@ def test_new_delivery_requires_admin_and_approved_recipient_and_never_exposes_or
         assert client.get(content(first), headers=receiver).status_code == 403
         assert client.get(content(second), headers=receiver).text == voice.exports["md"][1]
         assert ack(client, receiver, second).status_code == 200
-        change(client, admin, "revoke", 5, app="beer", target="work")
-        fresh = bearer(identities.approve_device(admin, app="beer", targets=["archive"]))
-        assert approve(client, bearer(admin), run, fresh, target="archive").status_code == 403
         assert listed(client, beer)[0]["status"] == "pending"
         assert client.get(content(first), headers=beer).text == voice.exports["md"][1]
         device = client.get("/v1/identity", headers=receiver).json()["device_id"]
@@ -172,7 +167,7 @@ def test_failed_notification_survives_restart_without_rerunning_or_leaking_text(
 
 
 @pytest.mark.parametrize("mode", ["off", "admin", "device", "legacy", "http", "missing", "untrusted_url",
-                                  "revoked", "drain", "regranted", "ok"])
+                                  "revoked", "drain", "reapproved", "ok"])
 def test_only_enabled_separate_verified_destination_and_authorized_device_may_notify(
         voice, admin, beer, monkeypatch, mode):
     import httpx
@@ -194,7 +189,7 @@ def test_only_enabled_separate_verified_destination_and_authorized_device_may_no
         monkeypatch.setenv("HOME_NOTIFY_URL", "https://user@mail.example")
     voice.status = "succeeded"
     with managed() as client:
-        if mode in ("revoked", "drain", "regranted"):
+        if mode in ("revoked", "drain", "reapproved"):
             voice.block = "/v1/jobs/job-42"
             run = submit(client, beer, prepare(client, admin, beer)).json()
             until(client, beer, run, lambda _: voice.block in voice.calls)
@@ -204,8 +199,8 @@ def test_only_enabled_separate_verified_destination_and_authorized_device_may_no
             elif mode == "drain":
                 change(client, admin, "drain", 4)
             else:
-                change(client, admin, "revoke", 4, app="beer", target="work")
-                change(client, admin, "grant", 5, app="beer", target="work")
+                change(client, admin, "drain", 4)
+                change(client, admin, "approve", 5)
             voice.block = None
         else:
             run = finished(client, admin, beer)
@@ -322,15 +317,12 @@ def test_expiry_without_polling_does_not_delete_only_copy(voice, admin, monkeypa
         assert (tmp_path / "home.sqlite3.inbox" / manifest["source"]["file_id"]).read_bytes() == b"original"
 
 
-def test_unapproved_inbox_grant_cannot_relabel_failed_transcription(voice, admin, beer, identities):
-    from .test_inbox import change as grant_inbox
-
+def test_failed_transcription_is_never_delivered_as_an_inbox_original(voice, admin, beer, identities):
     voice.status = "failed"
     receiver = bearer(identities.approve_device(admin, app="beer", targets=["work"]))
     with managed() as client:
         run = submit(client, beer, prepare(client, admin, beer)).json()
         until(client, beer, run, lambda r: r["status"] == "failed")
-        assert grant_inbox(client, admin).status_code == 200
         assert listed(client, beer) == []
         assert result(client, beer, run).status_code == 403
         assert approve(client, bearer(admin), run, receiver, target="work").status_code == 403

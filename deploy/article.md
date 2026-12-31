@@ -2,12 +2,12 @@
 
 `article.save@1` 只需一个原生 Brew。支持公众号单篇文章、X 单帖和长文、小红书图文及其分享短链。解析后如有视频或混合内容，本操作以 `unsupported_kind` 结束，不提交转写或旧任务。实况图只承诺静态原图。应用不接触上游下载地址、密钥、节点或模型接口。
 
-## 部署与授权
+## 部署
 
 1. 在[独立 HTTPS 入口](identity.md)确认设备已[配对](pairing.md)，核对主机、版本、目标和访问模式。备份数据库和收件目录，运行单个托管进程。按[节点访问模式](node-access.md)与[连接登记](catalog.md)核准原生 Brew。默认仅用独立业务令牌。免令牌需另行显式启用并完成来源与管理隔离验收。
 2. 批准同一实例的 `link.resolve` 与 `content.collect`。实际支持的平台取两份原生声明的交集。只接受内置站点及单篇链接，不支持带端口、用户信息、分享文案或嵌套网址的输入。页面参数中的非 ASCII 字符需按 URL 规则编码。
-3. 读图可选。只有同一采集实例还批准并就绪的 `image.read`，同时清单具备合规的 `X-Brew-Vision-Model`，才展示该选项。旧节点或未声明型号时仅可保存图文。业务写入前重新探测实例、模式、能力与批准代次。模型任务建单和重试均指定原型号。仅视觉就绪状态变为不可用时，仍按原有完整授权开放纯采集，目录修订变化且隐藏读图。未选读图的已受理任务可继续。已选读图的任务在下一次派发前停派，不自动降级。节点身份、静态声明、型号或审核代次不符时不能沿用完整授权。
-4. 管理员通过操作授权页或 `GET /admin/v1/operations` 核实 `article.save` 的平台、目的地与型号。向 `POST /admin/v1/operations/grant` 提交 `revision`、`operation`、`app`、`target` 和对应 `offer_digest`。每个应用、操作、目标独立授权。撤销调用同组 `/revoke`，可省摘要。改模或能力、权限变更后，需重新核准能力和操作，旧批准不能继续派单。
+3. 读图可选。只有同一采集实例还批准并就绪的 `image.read`，同时清单具备合规的 `X-Brew-Vision-Model`，才展示该选项。旧节点或未声明型号时仅可保存图文。业务写入前重新探测实例、模式、能力与批准代次。模型任务建单和重试均指定原型号。仅视觉就绪状态变为不可用时，仍开放纯采集，目录修订变化且隐藏读图。未选读图的已受理任务可继续。已选读图的任务在下一次派发前停派，不自动降级。节点身份、静态声明、型号或审核代次不符时原运行停止派发。
+4. 节点和能力批准后，已配对设备的目录里会出现 `article.save`，列出平台、目的地与型号，不需要单独授权。改模或能力、权限变更后，由管理员重新核准能力，变更前受理的运行不再派单。
 
 ## 设备调用
 
@@ -44,4 +44,4 @@
 - 缺少必要原图且节点明确报告任务或文件已失效时，返回 `collection_expired`。明确重试将使用已核对的采集依据新建采集任务，整组图片从新任务复制。旧副本按采集编号隔离。若已完成复制、仅在读图阶段发现过期，使用本地副本交付并注明读图缺项。[Brew 可能仅清理文件](https://github.com/HUA1255/brew/blob/aa3af37/brew/retention.py)，采集记录仍然成功。首次读图建单若收到 [422、`validation`、`INVALID_REQUEST`](https://github.com/HUA1255/brew/blob/aa3af37/brew/api/jobs.py)，先向原实例查询 `GET /v1/jobs/{采集编号}/files`，仅在明确过期或文件清单为空时交付本地副本。不重发模型请求，清单不符则暂停核对。
 - 收到 412 或 `DESTINATION_MISMATCH` 时，原视觉审批回到待核准，运行进入 `waiting/approval_required`。来源、实例或内容不符进入 `waiting/node_unverified`。建单或重试已发但受理不明进入 `waiting/submission_unknown`。以上均不得自动重发。取消调用 `POST /v1/runs/{run_id}/cancel`，无正文。若远程仍可能在处理，包括原任务轮询多次超时进入 `failed/read_interrupted` 后取消，将记录 `waiting/remote_cancel_unavailable`，后续不发布成果。业务身份不能撤回已发请求或删除节点文件。
 - 在仓库根目录执行 `uv sync --frozen --offline`、`uv run --frozen --offline pytest -q tests/test_article.py` 与 `uv run --frozen --offline pytest -q`。部署后仍须用批准的公开输入按以上调用顺序验证无模型图文、无图、可选读图、实际离线开图、回执重放和撤权。故障注入仅用隔离环境。
-- 回退前暂停提交、核对未完成运行和回执、撤销该操作授权，保留数据库与副本备份。新增表为 `home_article_runs`、`home_article_steps`、`home_article_images`。已发布成果沿用统一交付存储，未发布副本需保留待核对。旧版不识别新操作，隔离新运行后再切换，不删表、不恢复过时备份、不向旧任务队列重投。
+- 回退前暂停提交、核对未完成运行和回执，保留数据库与副本备份。新增表为 `home_article_runs`、`home_article_steps`、`home_article_images`。已发布成果沿用统一交付存储，未发布副本需保留待核对。旧版不识别新操作，隔离新运行后再切换，不删表、不恢复过时备份、不向旧任务队列重投。

@@ -89,11 +89,8 @@ class Deliveries:
                 AND a.device_id=d.device_id AND a.target=d.target
             JOIN home_devices u ON u.device_id=d.device_id AND u.app=p.app
             WHERE d.device_id=? AND p.app=? AND d.target IN (SELECT value FROM json_each(u.targets))
-            AND ((p.operation='inbox.store'
-                AND EXISTS (SELECT 1 FROM home_inbox_grants WHERE app=p.app AND target=d.target)
-                AND EXISTS (SELECT 1 FROM home_inbox_grants WHERE app=p.app AND target=p.target))
-            OR (p.operation!='inbox.store' AND (d.approved_at IS NOT NULL
-                OR (d.device_id=p.device_id AND d.target=p.target))))"""
+            AND (p.operation='inbox.store' OR d.approved_at IS NOT NULL
+                OR (d.device_id=p.device_id AND d.target=p.target))"""
 
     def publish(self, db, row, files, media, source, missing):
         """模板在记录成功的同一事务中发布完整清单，禁止用节点路径作文件名。"""
@@ -175,7 +172,6 @@ class Deliveries:
             # 已有 H05 记录在首次访问时补登记。写锁下只处理尚未登记的原目标。
             pending = db.execute(self.source + """
                 AND p.operation='inbox.store' AND p.device_id=? AND p.app=? AND (? IS NULL OR p.target=?)
-                AND EXISTS (SELECT 1 FROM home_inbox_grants WHERE app=p.app AND target=p.target)
                 AND NOT EXISTS (SELECT 1 FROM home_original_deliveries d WHERE d.run_id=p.run_id
                     AND d.device_id=p.device_id AND d.target=p.target AND d.manifest_version=1)""",
                 (*scope, target, target)).fetchall()
@@ -352,12 +348,9 @@ class Deliveries:
                 raise Rejected(401, "UNAUTHORIZED")
             row = db.execute(self.source + """
                 AND p.run_id=? AND p.app=?
-                AND (p.operation!='inbox.store' OR (
-                    EXISTS (SELECT 1 FROM home_inbox_grants WHERE app=p.app AND target=p.target)
-                AND EXISTS (SELECT 1 FROM home_inbox_grants WHERE app=p.app AND target=?)))
                 AND EXISTS (SELECT 1 FROM home_devices WHERE device_id=? AND app=p.app
                     AND expires_at>? AND ? IN (SELECT value FROM json_each(targets)))""",
-                (run_id, form.app, form.target, form.device_id, time.time(), form.target)).fetchone()
+                (run_id, form.app, form.device_id, time.time(), form.target)).fetchone()
             if not row:
                 raise Rejected()
             if form.manifest_version != 1 or (form.device_id, form.target) == (row["device_id"], row["target"]):
@@ -368,13 +361,6 @@ class Deliveries:
             return summary(self.register(db, row, form.device_id, form.target, owner=None))
 
     def redirect_transcript(self, db, row, form):
-        for target in (row["target"], form.target):
-            if row["operation"] == "audio.transcribe":
-                voice = self.inbox.catalog.read(db, "beebox")
-                if not voice.get("_manifest") or self.inbox.catalog.voice_grant_epoch(voice, form.app, target) is None:
-                    raise Rejected()
-            elif not operations.grant_epoch(db, self.inbox, dict(row) | {"target": target}):
-                raise Rejected()
         source = db.execute("""SELECT * FROM home_original_deliveries
             WHERE run_id=? AND device_id=? AND target=? AND manifest_version=1 AND approved_at IS NULL""",
             (row["run_id"], row["device_id"], row["target"])).fetchone()

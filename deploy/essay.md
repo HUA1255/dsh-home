@@ -6,21 +6,21 @@
 
 1. 备份数据库，按[节点登记](catalog.md)核实受限业务身份、实例与网络边界。在管理端测试 Brew 并批准 `research.essay`。按[原生声明](https://github.com/HUA1255/brew/blob/a9f744f/brew/api/capabilities.py)校验 `brew.essay.v1`、搜索阶段以及两者的就绪状态。该版本的旧清单本身不足以启用短文。
 2. 必须使用支持 [Brew #57](https://github.com/HUA1255/brew/issues/57) 的服务端。独立核对模型实际出口是 OpenCode Go，检索走 Tavily。能力响应必须同时带唯一有效的 `X-Brew-Summary-Model` 和 `X-Brew-Search-Provider: tavily`。新增任务和原号重试都必须执行相同的条件检查，包括排队后的复核。清单只说明配置就绪，不能证明真实检索成功。不能依赖会重写这些头的代理。
-3. 按[操作授权](minutes.md#服务端接入与授权)调用 `GET /admin/v1/operations`，检查短文的披露和交付文件，使用当前 `revision`、`offer_digest`、`operation=research.essay`、`app`、`target` 授权。每个应用和目标单独授予。只有配对安装也获准访问目标时，目录里才会出现该操作。
+3. 节点和能力批准后，已配对设备的目录里会出现 `research.essay`，列出披露和交付文件，不需要单独授权。
 
 ## 模板发布与回退
 
-管理员通过同一个 HTTPS 管理入口使用管理员 Bearer。版本指服务端内置实现，客户端协议主版本另算。当前每个内置组合操作只提供版本 1，初始发布与现有授权兼容。只有当前代码支持的内置版本可以发布。不能导入脚本、节点地址或其他流程。
+管理员通过同一个 HTTPS 管理入口使用管理员 Bearer。版本指服务端内置实现，客户端协议主版本另算。当前每个内置组合操作只提供版本 1，只有当前代码支持的内置版本可以发布。不能导入脚本、节点地址或其他流程。
 
-- `GET /admin/v1/templates` 返回全局 `revision`、`templates`（每项含 `operation`、`version`、`published`）和最近 100 条成功变更的 `audit`，按修订号递增。发布只允许管理员审阅和授权，设备仍需单独获得操作授权。
+- `GET /admin/v1/templates` 返回全局 `revision`、`templates`（每项含 `operation`、`version`、`published`）和最近 100 条成功变更的 `audit`，按修订号递增。发布后已配对设备即可使用。
 - 向 `POST /admin/v1/templates/preview` 发送下例。动作 `withdraw` 撤回发布，`publish` 批准重新发布，`rollback` 恢复该操作上一次变更前的发布状态。回退同样追加新修订。没有可回退记录、同状态重复操作、未知版本或修订冲突均不执行。
 
   ```json
   {"revision":0,"operation":"research.essay","version":1,"action":"withdraw"}
   ```
 
-- 核对 `before_version`、`after_version`（未发布为 null）和 `impact`。其中 `grants` 为登记授权数，可能包含已失效授权，`unsubmitted_plans` 为尚未到期的未提交计划数，`accepted_runs` 包含历史终态。预览不改配置。确认后将原请求补上返回的 `preview_digest`，发往 `POST /admin/v1/templates/apply`。修订、授权代次或影响数量变化时返回 409，重新预览。本地 `home_template_audit` 保留所有成功变更，含管理员角色、时间、动作、前后版本、影响数量与摘要，不记录输入、凭据或引用正文。
-- 撤回后旧计划失效，尚未派发或待重试的写入停止。重新发布、回退都不会恢复旧授权，重新核对并授予。已获节点编号的运行仍按原实例和原号读取，已封存的历史交付按原目标和保留期领取。变更不撤销已经送出的请求。
+- 核对 `before_version`、`after_version`（未发布为 null）和 `impact`。其中 `unsubmitted_plans` 为尚未到期的未提交计划数，`accepted_runs` 包含历史终态。预览不改配置。确认后将原请求补上返回的 `preview_digest`，发往 `POST /admin/v1/templates/apply`。修订或影响数量变化时返回 409，重新预览。本地 `home_template_audit` 保留所有成功变更，含管理员角色、时间、动作、前后版本、影响数量与摘要，不记录输入、凭据或引用正文。
+- 撤回后旧计划失效，尚未派发或待重试的写入停止。重新发布或回退后，设备须重新试算。已获节点编号的运行仍按原实例和原号读取，已封存的历史交付按原目标和保留期领取。变更不撤销已经送出的请求。
 
 ## Beer 调用顺序
 
@@ -42,4 +42,4 @@
 - 写入意图前的临时探测错误、原号读取的临时错误分别按 1、2、4、8 秒退避。仍失败时显示 `failed / probe_interrupted` 或 `failed / read_interrupted`。前者可手动重试派发前核验，后者手动重试仅续查原号。若续查发现原任务已失败且可重试，再次确认后才允许原号重跑。
 - 封存前核对正文和引用总字节数。空间不足或存储异常显示 `insufficient_storage` 或 `storage_unavailable`，从 5 秒开始退避，最长 300 秒。核对收件目录和数据库磁盘。恢复后重新读取原任务并一起封存正文和引用，不重新提交模型任务。
 - 在仓库根目录执行 `uv sync --frozen --offline` 及 `uv run --frozen --offline pytest -q tests/test_managed_essay.py tests/test_operations.py`，再运行全量隔离测试。上线须另用批准材料验证真实检索、正文、引用、目标回执和重复请求。只保留脱敏证据。
-- 回退优先撤回模板并检查在途运行。回退服务版本前另行撤销相关操作授权，核对原号并备份一致数据库，保留能识别新运行的读取入口。旧版不理解模板撤回、`home_essay_attempts` 和 `home_essay_cancellations`，不能让它在含新运行的库上继续派发。
+- 回退优先撤回模板并检查在途运行。回退服务版本前核对原号并备份一致数据库，保留能识别新运行的读取入口。旧版不理解模板撤回、`home_essay_attempts` 和 `home_essay_cancellations`，不能让它在含新运行的库上继续派发。

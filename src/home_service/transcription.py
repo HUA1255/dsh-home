@@ -39,7 +39,7 @@ def accept(db, inbox, run_id, plan):
     catalog = inbox.catalog
     voice = catalog.read(db, "beebox")
     epoch = (operations.accept(db, inbox, plan) if plan["operation"] == "meeting.minutes"
-             else catalog.voice_grant_epoch(voice, plan["app"], plan["target"]))
+             else catalog.voice_epoch(voice))
     if epoch is None:
         raise Rejected()
     db.execute("""INSERT INTO home_transcription_runs
@@ -160,14 +160,14 @@ def original_connection(catalog, db, row, node):
 
 
 def authorized(inbox, db, row):
-    """派单、重试和通知只认主槽的原实例及连续授权。"""
+    """派单、重试和通知只认主槽的原实例、原节点代次和未撤销的设备。"""
     if row["operation"] == "meeting.minutes":
         return operations.authorized(db, inbox, row)
     _, voice = original_connection(inbox.catalog, db, row, "beebox")
     if (voice.get("_manifest", {}).get("version") != row["declaration"]
             or voice["health"] == "failed"):
         return False
-    epoch = inbox.catalog.voice_grant_epoch(voice, row["app"], row["target"])
+    epoch = inbox.catalog.voice_epoch(voice)
     return epoch is not None and epoch == row["grant_epoch"] and device_allowed(db, row)
 
 

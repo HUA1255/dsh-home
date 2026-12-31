@@ -1,4 +1,4 @@
-"""独立托管收件箱。配对、应用授权和每次上传确认互相独立。"""
+"""独立托管收件箱。配对即可使用，每次上传仍单独确认。"""
 
 import asyncio
 import errno
@@ -19,9 +19,9 @@ from fastapi.routing import APIRoute
 from pydantic import BaseModel, Field, StrictBool, RootModel, model_validator
 from starlette.requests import ClientDisconnect
 
-from . import nas, notify, operations, recovery, registry, summary, transcription
-from .catalog import Grant, _version, invalid_change
-from .identity import CredentialGuard, bearer, current_device, is_current_admin
+from . import nas, notify, operations, recovery, registry, summary, template_admin, transcription
+from .catalog import _version
+from .identity import CredentialGuard, current_device
 from .inbox_files import InboxFiles, Rejected
 from .management import Identifier, read_form
 from .webdav import WebDAV
@@ -200,12 +200,6 @@ class Inbox:
                 self.webdav = None
                 self.archive_blocked = True
                 logging.getLogger(__name__).warning("WebDAV 配置无效，已暂停接收新录音")
-            db.execute("""CREATE TABLE IF NOT EXISTS home_inbox_grants (
-                app TEXT NOT NULL, target TEXT NOT NULL, epoch INTEGER NOT NULL, PRIMARY KEY(app, target))""")
-            db.execute("""CREATE TABLE IF NOT EXISTS home_inbox_audit (
-                revision INTEGER PRIMARY KEY, occurred_at REAL NOT NULL, actor TEXT NOT NULL,
-                action TEXT NOT NULL, grant_digest TEXT NOT NULL)""")
-
             db.execute("""CREATE TABLE IF NOT EXISTS home_inbox_plans (
                 plan_id TEXT PRIMARY KEY, device_id TEXT NOT NULL, app TEXT NOT NULL, target TEXT NOT NULL,
                 offer_revision TEXT NOT NULL, size INTEGER NOT NULL, sha256 TEXT NOT NULL,
@@ -263,47 +257,21 @@ class Inbox:
         except (OSError, sqlite3.Error):
             logging.getLogger(__name__).warning("收件箱暂存清理失败，请核对存储")
 
-    def manage(self, token, action=None, change=None):
-        with self.store.transaction(write=change is not None) as db:
-            if not is_current_admin(db, token):
-                raise Rejected(401, "UNAUTHORIZED")
-            revision = db.execute("SELECT coalesce(max(revision), 0) FROM home_inbox_audit").fetchone()[0]
-            if change:
-                scope = (change.app, change.target)
-                if self.guard.matches(db, *scope):
-                    raise Rejected(400, "INVALID_CHANGE")
-                if change.revision != revision:
-                    raise Rejected(409, "GRANT_CONFLICT")
-                revision += 1
-                if action == "grant":
-                    changed = db.execute("INSERT OR IGNORE INTO home_inbox_grants VALUES (?, ?, ?)",
-                                         (*scope, revision))
-                else:
-                    changed = db.execute("DELETE FROM home_inbox_grants WHERE app=? AND target=?", scope)
-                if changed.rowcount != 1:
-                    raise Rejected(409, "GRANT_CONFLICT")
-                db.execute("INSERT INTO home_inbox_audit VALUES (?, ?, 'admin', ?, ?)",
-                           (revision, time.time(), action, _version(*scope)))
-            rows = db.execute("SELECT app, target FROM home_inbox_grants ORDER BY app, target")
-            return {"revision": revision, "grants": [dict(row) for row in rows]}
-
-    def offers(self, db, principal):
-        rows = db.execute("SELECT target, epoch FROM home_inbox_grants WHERE app=? ORDER BY target",
-                          (principal.app,))
-        allowed = {target: epoch for target, epoch in rows if target in principal.targets}
-        if not allowed:
+    def offers(self, principal):
+        targets = sorted(principal.targets)
+        if not targets:
             return []
         offer = {"id": "inbox.store", "major": 1, "title": "原样收件", "state": "ready",
                  "input": {"kind": "file", "max_bytes": MAX_BYTES}, "options": [],
                  "required_outputs": ["original"], "optional_outputs": [],
                  "data_use": [{"material": "file", "destination": DESTINATION}],
-                 "delivery_targets": list(allowed), "approval": "per_run"}
+                 "delivery_targets": targets, "approval": "per_run"}
         offer["offer_revision"] = _version(self.store.home_id, principal.device_id, principal.app,
-                                           allowed, offer, RETENTION, PLAN_SECONDS)
+                                           targets, offer, RETENTION, PLAN_SECONDS)
         return [offer]
 
     def available(self, db, user):
-        offers = self.catalog.voice_offers(db, user) + self.offers(db, user) + operations.offers(db, self, user)
+        offers = self.catalog.voice_offers(db, user) + self.offers(user) + operations.offers(db, self, user)
         if self.archive_blocked:
             return [op for op in offers if op["id"] not in RECORDINGS]
         if dav := self.webdav:
@@ -671,20 +639,7 @@ def mount_inbox(admin_app, device_app, identities, path):
     admin = APIRouter(route_class=InboxRoute)
     device = APIRouter(route_class=InboxRoute)
 
-    operations.mount(admin, inbox)
-
-    @admin.get("/v1/inbox")
-    def get_grants(request: Request):
-        return inbox.manage(bearer(request))
-
-    @admin.post("/v1/inbox/{action}")
-    async def update_grants(request: Request, action: str):
-        if action not in ("grant", "revoke"):
-            raise Rejected(404, "UNKNOWN_ACTION")
-        change = await read_form(request, Grant, invalid_change)
-        if isinstance(change, JSONResponse):
-            return change
-        return await run_in_threadpool(inbox.manage, bearer(request), action, change)
+    template_admin.mount(admin, inbox)
 
     @device.post("/plans")
     async def plan(request: Request):

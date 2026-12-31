@@ -115,29 +115,14 @@ class Review(Change):
     capability: Identifier
 
 
-class Grant(Change):
-    app: Identifier
-    target: Identifier
-
-
 def invalid_change(status):
     codes = {400: "INVALID_CHANGE", 413: "CHANGE_TOO_LARGE", 415: "JSON_REQUIRED"}
     return JSONResponse({"code": codes[status]}, status_code=status)
 
 
-def _grant_key(app, target):
-    return f"{app}/{target}"
-
-
-def _can_grant(snapshot, slot):
-    return (snapshot["node"] == "beebox" and snapshot["state"] == "approved" and slot is not None
-            and (not slot.instance or (snapshot["health"] == "healthy" and "_manifest" in snapshot)))
-
-
 def _admin_view(db, snapshot, slot):
     if slot:
         snapshot["access_mode"] = slot.mode
-    snapshot["can_grant"] = _can_grant(snapshot, slot)
     if snapshot["node"] in ("beebox", "beebox_drain") and "instance_id" in snapshot:
         active, waiting = db.execute("""
             SELECT count(*) FILTER (WHERE state IN ('pending', 'dispatching', 'running')),
@@ -155,15 +140,15 @@ def _admin_view(db, snapshot, slot):
                   AND json_extract(o.snapshot, '$.nodes.beebox.instance')=:instance
             )""", {"instance": snapshot["instance_id"]}).fetchone()
         snapshot.update(bound_jobs=active, waiting=waiting)
-    return {k: v for k, v in snapshot.items() if not k.startswith("_")}
+    return {k: v for k, v in snapshot.items() if not k.startswith("_") and k != "grants"}
 
 
-def _audit(db, actor, node, action, revision, result, grant_digest=None, scope=None):
+def _audit(db, actor, node, action, revision, result, scope=None):
     """只存变更范围和结果。与相应写操作共用事务，记录失败时一并回滚。"""
     db.execute("""INSERT INTO home_connection_audit
-        (occurred_at, actor, node, action, before_revision, after_revision, result, grant_digest, scope)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-        (int(time.time()), actor, node, action, revision - 1 if revision else None, revision, result, grant_digest, scope))
+        (occurred_at, actor, node, action, before_revision, after_revision, result, scope)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+        (int(time.time()), actor, node, action, revision - 1 if revision else None, revision, result, scope))
 
 
 class Catalog:
@@ -272,11 +257,9 @@ class Catalog:
             return inbox.available(db, principal)
 
     @staticmethod
-    def voice_grant_epoch(voice, app, target):
-        """已受理的运行另行实测节点，只依赖原应用和目标的连续授权。"""
-        if voice["state"] != "approved" or {"app": app, "target": target} not in voice["grants"]:
-            return None
-        return voice["_epochs"].get(_grant_key(app, target))
+    def voice_epoch(voice):
+        """节点代次。节点拒绝、排空或重新登记后，原代次的运行不再派发。"""
+        return max(voice["_epochs"].values(), default=0) if voice["state"] == "approved" else None
 
     def voice_offers(self, db, principal):
         return self._voice_offers(principal, self.read(db, "beebox"))
@@ -285,11 +268,9 @@ class Catalog:
     def _voice_offers(principal, voice):
         if voice["state"] not in ("approved", "paused", "draining"):
             return []
-        allowed = {g["target"]: voice["_epochs"][_grant_key(g["app"], g["target"])]
-                   for g in voice["grants"]
-                   if g["app"] == principal.app and g["target"] in principal.targets}
-        if not allowed:
+        if not principal.targets:
             return []
+        allowed = dict.fromkeys(principal.targets, max(voice["_epochs"].values(), default=0))
         if voice["state"] in ("paused", "draining"):
             reason = "paused"
         elif voice["health"] != "healthy":
@@ -323,7 +304,7 @@ class Catalog:
         if health == "business_denied":
             current["problem"] = "business_denied"
             current["_denial"] = current["revision"] + 1
-            current["_epochs"] = dict.fromkeys(current["_epochs"], current["revision"] + 1)
+            registry.interrupt(current, current["revision"] + 1)
             health = "failed"
         elif current.get("problem") != "business_denied":
             current.pop("problem", None)
@@ -493,8 +474,6 @@ class Catalog:
                 if action == "test" and self.slots[node].instance:
                     self.merge_probe(db, self.read(db, node), health, None, restrictions_only=True)
                 return JSONResponse({"code": "UNAUTHORIZED", "retryable": False}, status_code=401)
-            if isinstance(change, Grant) and self.credentials.matches(db, change.app, change.target):
-                return JSONResponse({"code": "INVALID_CHANGE"}, status_code=400)
             # 等待写锁时测试可能已过期，批准和恢复都以此刻读到的健康状态为准。
             current = self.read(db, node)
             state = current["state"]
@@ -523,28 +502,19 @@ class Catalog:
                     scope = registry.audit_scope(current)
                 elif change.capabilities is not None:
                     return conflict()
+                if state == "pending":
+                    registry.interrupt(current, change.revision + 1)
                 current["state"] = "approved"
                 current["_approval"] = change.revision + 1
             elif action == "pause" and state == "approved":
                 current["state"] = "paused"
             elif action == "drain" and state in ("approved", "paused") and "instance_id" in current:
                 current["state"] = "draining"
-                current["_epochs"] = dict.fromkeys(current["_epochs"], change.revision + 1)
+                registry.interrupt(current, change.revision + 1)
             elif isinstance(change, Review):
                 if not registry.review(current, change.capability, action):
                     return conflict()
                 scope = registry.audit_scope(current, change.capability)
-            elif isinstance(change, Grant) and node == "beebox":
-                grant = {"app": change.app, "target": change.target}
-                key = _grant_key(change.app, change.target)
-                if action == "grant" and _can_grant(current, self.slots[node]) and grant not in current["grants"]:
-                    current["grants"].append(grant)
-                    current["_epochs"][key] = change.revision + 1
-                elif action == "revoke" and grant in current["grants"]:
-                    current["grants"].remove(grant)
-                    del current["_epochs"][key]
-                else:
-                    return conflict()
             else:
                 return conflict()
             updated = db.execute("""UPDATE home_connections SET snapshot=?, revision=revision+1
@@ -553,11 +523,7 @@ class Catalog:
             if not updated:
                 return conflict()
             result = current["health"] if action == "test" else current["state"]
-            grant_digest = None
-            if isinstance(change, Grant):
-                result = "granted" if action == "grant" else "revoked"
-                grant_digest = _version(change.app, change.target)
-            _audit(db, "admin", node, action, change.revision + 1, result, grant_digest, scope)
+            _audit(db, "admin", node, action, change.revision + 1, result, scope)
             return _admin_view(db, self.read(db, node), self.slots[node])
 
 
@@ -579,7 +545,7 @@ def mount_catalog(root: FastAPI, admin: FastAPI, device: FastAPI, path: Path, ho
             return JSONResponse({"code": "UNKNOWN_CONNECTION"}, status_code=404)
         if node == "beebox_drain":
             return JSONResponse({"code": "CONNECTION_CONFLICT"}, status_code=409)
-        model = Grant if action in ("grant", "revoke") else Change
+        model = Change
         if node == "brew" and action == "test":
             model = BrewTest
         if action == "approve":

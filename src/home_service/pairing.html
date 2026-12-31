@@ -27,7 +27,7 @@ button:disabled {opacity:.55;cursor:wait}
 </head>
 <body>
 <main>
-<header><h1>设备配对</h1><a href="/manage">连接与应用授权</a><a href="/manage/runs">运行与交付</a></header>
+<header><h1>设备配对</h1><a href="/manage">节点连接</a><a href="/manage/runs">运行与交付</a></header>
 <article>
 <p>只在核实 home 地址和证书后输入管理员凭据。离开本页即清除。</p>
 <label id="login">管理员凭据<input id="token" type="password" autocomplete="off" spellcheck="false"></label>
@@ -68,7 +68,7 @@ function field(parent, label) {
   el.oninput = () => {
     if (token && el.value.includes(token)) {
       el.value = '';
-      statusLine.textContent = '请检查应用、核对码和授权目标。';
+      statusLine.textContent = '请检查核对码和收件目标。';
     }
   };
   return el;
@@ -84,7 +84,7 @@ function render(data) {
   content.replaceChildren();
   node(content, 'p', '当前 home · ' + data.home_id);
   node(content, 'h2', '配对申请');
-  node(content, 'p', '用途为建立设备身份、读取已授权的能力目录。配对不会自动授予业务操作、外发或自动写库权限。设备和应用名称由申请者填写，请在原设备上逐项核对。');
+  node(content, 'p', '批准后，设备可使用全部操作并读取历史，直到撤销。设备和应用名称由申请者填写，请核对原设备上的核对码。');
   if (!data.requests.length) node(content, 'p', '没有有效申请。');
   for (const p of data.requests) {
     const card = node(content, 'article');
@@ -96,26 +96,25 @@ function render(data) {
       continue;
     }
     const code = field(card, '输入设备显示的核对码（含短横线）');
-    const app = field(card, '确认应用标识');
-    const targets = field(card, '授权目标（英文逗号分隔，无目标请填“无”）');
+    const targets = field(card, '收件目标（多个用英文逗号分隔）');
+    // 没有申请目标时，沿用这个应用上一台设备的目标。
+    const previous = data.devices.find(d => d.app === p.app && d.targets.length);
+    targets.value = (p.requested_targets.length ? p.requested_targets : previous?.targets || []).join(',');
     const row = node(card, 'div');
     row.className = 'row';
     const path = endpoint + '/' + encodeURIComponent(p.pairing_id);
     action(row, '批准配对', () => {
-      if ([app, targets, code].some(el => el.value.includes(token))) {
-        app.value = targets.value = code.value = '';
-        statusLine.textContent = '请检查应用、核对码和授权目标。';
+      if ([targets, code].some(el => el.value.includes(token))) {
+        targets.value = code.value = '';
+        statusLine.textContent = '请检查核对码和收件目标。';
         return;
       }
       const value = targets.value.trim();
-      if (!value || app.value.trim() !== p.app || code.value.trim() !== p.check_code) {
-        statusLine.textContent = '请检查应用、核对码和授权目标。';
+      if (!value || code.value.trim() !== p.check_code) {
+        statusLine.textContent = '请检查核对码和收件目标。';
         return;
       }
-      const grants = value === '无' ? [] : value.split(',').map(t => t.trim());
-      if (confirm('已在原设备核对应用、核对码和授权目标，确认批准配对？')) {
-        update(path + '/approve', {app: app.value.trim(), check_code: code.value.trim(), targets: grants});
-      }
+      update(path + '/approve', {app: p.app, check_code: code.value.trim(), targets: value.split(',').map(t => t.trim())});
     });
     action(row, '拒绝', () => update(path + '/deny'), true);
   }

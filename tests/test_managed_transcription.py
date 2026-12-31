@@ -7,6 +7,7 @@ import time
 import httpx
 import pytest
 
+from .conftest import bearer, business, revoke
 from .test_catalog import ADMIN, CATALOG, admin, approve_voice, beer, change, identities, managed
 from .test_inbox import confirm, lookup, submit, upload
 
@@ -116,9 +117,7 @@ def test_only_verified_scoped_instance_can_publish_an_offer(voice, admin, beer):
         voice.manifest["instance_id"] = "voice-a"
         assert change(client, admin, "test", 3)["health"] == "healthy"
         change(client, admin, "approve", 4)
-        assert client.get(CATALOG, headers=beer).json()["operations"] == []
-        change(client, admin, "grant", 5, app="beer", target="work")
-        [op] = client.get(CATALOG, headers=beer).json()["operations"]
+        [op] = business(client, beer)
         assert op["state"] == "ready" and op["input"]["max_bytes"] == 1000000
         assert op["required_outputs"] == ["transcript.md"] and op["delivery_targets"] == ["work"]
         assert "voice-a" not in str(op) and "scoped-token" not in str(op)
@@ -132,7 +131,7 @@ def test_home_admin_cannot_be_misconfigured_as_node_credential(voice, admin, mon
 
 
 def intent(client, beer):
-    [offer] = client.get(CATALOG, headers=beer).json()["operations"]
+    offer = next(op for op in business(client, beer) if op["id"] == "audio.transcribe")
     return {"operation": "audio.transcribe", "major": 1, "offer_revision": offer["offer_revision"],
             "input": {"kind": "audio.file", "format": "wav", "bytes": 8,
                       "sha256": "0682c5f2076f099c34cfdd15a9e063849ed437a49677e6fcc5b4198c76575be5"},
@@ -158,10 +157,8 @@ def test_audio_approval_is_explicit_and_bound_to_current_offer(voice, admin, bee
         assert "/v1/files" not in voice.calls
 
 
-def prepare(client, admin, beer, *, include_archive=False):
+def prepare(client, admin, beer):
     approve_voice(client, admin)
-    if include_archive:
-        change(client, admin, "grant", 4, app="beer", target="archive")
     form = intent(client, beer)
     plan = client.post("/v1/plans", headers=beer, json=form).json()
     assert confirm(client, beer, plan).status_code == 200
@@ -253,7 +250,7 @@ def test_crash_without_remote_id_never_resubmits(voice, admin, beer, blocked):
         assert voice.calls.count(blocked) == 1
 
 
-def test_retry_failed_attempt_only_once_and_only_with_current_grant(voice, admin, beer, identities):
+def test_retry_failed_attempt_only_once_and_only_by_owner_until_revoked(voice, admin, beer, identities):
     from .conftest import bearer
 
     other = bearer(identities.approve_device(admin, app="beer", targets=["work"]))
@@ -269,8 +266,8 @@ def test_retry_failed_attempt_only_once_and_only_with_current_grant(voice, admin
         assert client.post(url, headers=beer, json={"attempt": 1}).status_code == 409
         again = until(client, beer, run, lambda r: r["status"] == "failed")
         assert again["attempt"] == 2
-        change(client, admin, "revoke", 4, app="beer", target="work")
-        assert client.post(url, headers=beer, json={"attempt": 2}).status_code == 403
+        revoke(client, admin, beer)
+        assert client.post(url, headers=beer, json={"attempt": 2}).status_code == 401
         assert voice.calls.count("/v1/jobs/job-42/retry") == 1
         assert voice.calls.count("/v1/files") == voice.calls.count("/v1/jobs") == 1
 
@@ -359,13 +356,13 @@ def test_invalid_device_grant_prevents_upload(voice, admin, beer, identities, ta
         assert "/v1/files" not in voice.calls and "/v1/jobs" not in voice.calls
 
 
-def test_revoke_during_upload_stops_before_create_even_after_regrant(voice, admin, beer):
+def test_drain_during_upload_stops_before_create_even_after_reapproval(voice, admin, beer):
     voice.block = "/v1/files"
     with managed() as client:
         run = submit(client, beer, prepare(client, admin, beer)).json()
         until(client, beer, run, lambda _: "/v1/files" in voice.calls)
-        change(client, admin, "revoke", 4, app="beer", target="work")
-        change(client, admin, "grant", 5, app="beer", target="work")
+        change(client, admin, "drain", 4)
+        change(client, admin, "approve", 5)
         voice.block = None
         result = until(client, beer, run, lambda r: r["status"] == "waiting")
         assert result["reason"] == "approval_required" and "/v1/jobs" not in voice.calls
@@ -441,7 +438,7 @@ def test_shared_node_token_prevents_either_probe(voice, monkeypatch, admin, lega
 
 
 @pytest.mark.parametrize("during_upload", ["stale", "other_target", "pause"])
-def test_dispatch_requires_original_grant_and_live_check_after_upload(
+def test_dispatch_requires_paired_target_and_live_check_after_upload(
         voice, admin, identities, monkeypatch, during_upload):
     from .conftest import bearer
 
@@ -449,19 +446,20 @@ def test_dispatch_requires_original_grant_and_live_check_after_upload(
     voice.status = "succeeded"
     voice.block = "/v1/files"
     with managed() as client:
-        form = prepare(client, admin, beer, include_archive=True)
+        form = prepare(client, admin, beer)
         old_offer = intent(client, beer)
         run = submit(client, beer, form).json()
         until(client, beer, run, lambda _: "/v1/files" in voice.calls)
         if during_upload == "stale":
             later = time.time() + 95
             monkeypatch.setattr(time, "time", lambda: later)
-            [offer] = client.get(CATALOG, headers=beer).json()["operations"]
+            [offer] = business(client, beer)
             assert offer["reason"] == "node_unavailable"
         elif during_upload == "other_target":
-            change(client, admin, "revoke", 5, app="beer", target="archive")
+            with identities.transaction() as db:
+                db.execute("UPDATE home_devices SET targets='[\"work\"]'")
         else:
-            change(client, admin, "pause", 5)
+            change(client, admin, "pause", 4)
         assert client.post("/v1/plans", headers=beer, json=old_offer).status_code == 409
         voice.block = None
         result = until(client, beer, run, lambda r: r["status"] in ("succeeded", "waiting"))
@@ -490,7 +488,7 @@ def test_read_errors_retry_only_temporary_failures_for_same_job(voice, admin, be
         if status == 403:
             assert result["reason"] == "node_unverified"
             assert voice.calls.count(path) == 1
-            assert client.get(CATALOG, headers=beer).json()["operations"][0]["state"] == "unavailable"
+            assert business(client, beer)[0]["state"] == "unavailable"
             assert client.post("/v1/plans", headers=beer, json=other).status_code == 409
             assert submit(client, beer, second).status_code == 409
         else:
@@ -657,33 +655,29 @@ def test_business_denied_stops_dispatch_even_when_optional(voice, admin, beer, p
             assert final["status"] == "succeeded" and final["missing"] == ["subtitles.srt"]
         else:
             assert final["status"] == "waiting"
-        assert client.get(CATALOG, headers=beer).json()["operations"][0]["state"] == "unavailable"
+        assert business(client, beer)[0]["state"] == "unavailable"
         assert client.post("/v1/plans", headers=beer, json=prior).status_code == 409
         assert voice.calls.count("/v1/files") == 1
         assert voice.calls.count("/v1/jobs") == int(path != "/v1/files")
     for _ in range(2):
         with managed() as restarted:
-            assert restarted.get(CATALOG, headers=beer).json()["operations"][0]["state"] == "unavailable"
+            assert business(restarted, beer)[0]["state"] == "unavailable"
 
 
-@pytest.mark.parametrize("action, denied", [("pause", 409), ("revoke", 403)])
-def test_upload_lookup_survives_loss_of_submit_permission_only(voice, admin, beer, identities, action, denied):
+def test_upload_lookup_survives_node_pause_until_device_revoked(voice, admin, beer, identities):
     from .conftest import bearer
 
     other = bearer(identities.approve_device(admin, app="beer", targets=["work"]))
     with managed() as client:
         form = prepare(client, admin, beer)
-        if action == "pause":
-            change(client, admin, "pause", 4)
-        else:
-            change(client, admin, "revoke", 4, app="beer", target="work")
+        change(client, admin, "pause", 4)
         url = "/v1/files?request_id=up-1"
         response = client.get(url, headers=beer)
         assert response.status_code == 200
         assert response.json() == {"files": [form["input"]]}
         assert lookup(client, other) == []
-        assert upload(client, beer, form).status_code == denied
-        assert submit(client, beer, form).status_code == 404
+        assert upload(client, beer, form).status_code == 409
+        assert submit(client, beer, form).status_code == 409
         assert "/v1/files" not in voice.calls
         device = client.get("/v1/identity", headers=beer).json()["device_id"]
         with identities.transaction() as db:

@@ -1,6 +1,6 @@
 # home 身份与本机管理授权
 
-旧协议已退役，历史记录须[单独授权](upgrade.md#只读历史)。独立 HTTPS 服务提供身份核验、[设备配对与撤销](pairing.md)和[连接管理与能力目录](catalog.md)。管理员在主机本地初始化。单独授权后可[原样收件](inbox.md)并[领取原件、确认交付](delivery.md)。另行批准受限语音实例和应用后可[提交文件转写](transcription.md)。管理员从 `/manage/runs` 查看[转写交付与通知](delivery.md)。
+旧协议已退役，历史记录见[只读历史](upgrade.md#只读历史)。独立 HTTPS 服务提供身份核验、[设备配对与撤销](pairing.md)和[连接管理与能力目录](catalog.md)。管理员在主机本地初始化。配对后可[原样收件](inbox.md)并[领取原件、确认交付](delivery.md)。批准受限语音实例后可[提交文件转写](transcription.md)。管理员从 `/manage/runs` 查看[转写交付与通知](delivery.md)。
 
 ## 主机操作
 
@@ -47,7 +47,7 @@
 
 旧共享密钥不授予任何身份，访问身份接口时返回 `401`。
 
-路由从 `request.state.principal` 获取服务端核验过的身份。管理员在 `/manage/pairings` 核对设备、应用、核对码和目标。批准后仅原申请者能领取一次设备凭证，管理页面不接收设备凭据。凭证一直有效，直到管理员撤销。管理员在 `/manage` 另行管理连接和应用授权，设备用会话访问 `GET /v1/capabilities`。身份获批不代表任何具体操作或外发已获准。
+路由从 `request.state.principal` 获取服务端核验过的身份。管理员在 `/manage/pairings` 核对设备、应用、核对码和目标。批准后仅原申请者能领取一次设备凭证，管理页面不接收设备凭据。凭证一直有效，直到管理员撤销。管理员在 `/manage` 管理节点连接，设备用会话访问 `GET /v1/capabilities`。配对批准后，设备即可使用全部操作，并把材料交给目录里列出的去向。
 
 运行受理和原件交付在写事务内登记服务端分配的编号及归属。每次访问复核当前会话、设备、应用和目标，禁止从请求正文获取身份。原件交付另按接收设备、目标和清单版本校验。管理员可批准原件或转写成果再交付，不能用管理会话下载、提交业务运行或替设备确认。
 
@@ -56,9 +56,9 @@
 在仓库根目录运行 `uv run --frozen pytest tests/test_managed_app.py tests/test_identities.py tests/test_history.py`，完整回归运行 `uv run --frozen pytest`。模拟测试不能代替下列部署验收。
 
 1. 从获准的 tailnet 客户端核对网关主机的完整 DNS 名、解析地址、证书链及主机名。禁止跳过证书检查或跟随重定向。检查两条 HTTPS 身份接口匿名和旧密钥均返回 `401`，旧路由 `/health`、`/recordings` 返回 `404`。确认其他机器无法直接访问 8788。
-2. 从私人终端通过 HTTPS 核验管理员，确认管理接口返回 `200`、角色为 `admin`，`home_id` 与主机本地 `IdentityStore` 读取的值一致，设备接口返回 `403`。按[历史授权](upgrade.md#只读历史)核对读取和拒绝场景。仅记录状态码和脱敏结论，勿保存域名、证书、路径或凭据。全部通过才标记启用。
+2. 从私人终端通过 HTTPS 核验管理员，确认管理接口返回 `200`、角色为 `admin`，`home_id` 与主机本地 `IdentityStore` 读取的值一致，设备接口返回 `403`。按[只读历史](upgrade.md#只读历史)核对读取和拒绝场景。仅记录状态码和脱敏结论，勿保存域名、证书、路径或凭据。全部通过才标记启用。
 
-按[设备配对](pairing.md)和[能力目录](catalog.md)分别验收。正常停用前先[核对原样收件并撤销授权](inbox.md#存储验证和回退)，再处理其他新增授权。若入口不再可信，优先隔离它。关闭转发前先用 `tailscale serve status` 确认 HTTPS 443 的 `/` 仍指向 `http://127.0.0.1:8788`。目标不符就停止操作。[`off` 按路径删除配置](https://github.com/tailscale/tailscale/blob/main/cmd/tailscale/cli/serve_v2.go#L1484-L1515)，省略 `--set-path=/` 可能删除同端口的所有路径。如提示批量删除，明确回答 `n` 并停止，不要直接回车或使用 `--yes`。
+按[设备配对](pairing.md)和[能力目录](catalog.md)分别验收。正常停用前先[核对原样收件](inbox.md#存储验证和回退)。若入口不再可信，优先隔离它。关闭转发前先用 `tailscale serve status` 确认 HTTPS 443 的 `/` 仍指向 `http://127.0.0.1:8788`。目标不符就停止操作。[`off` 按路径删除配置](https://github.com/tailscale/tailscale/blob/main/cmd/tailscale/cli/serve_v2.go#L1484-L1515)，省略 `--set-path=/` 可能删除同端口的所有路径。如提示批量删除，明确回答 `n` 并停止，不要直接回车或使用 `--yes`。
 
 ```sh
 tailscale serve --bg --https=443 --set-path=/ http://127.0.0.1:8788 off

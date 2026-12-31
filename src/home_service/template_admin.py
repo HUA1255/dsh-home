@@ -61,14 +61,12 @@ def preview(db, form, revision, module):
         after = module.VERSION if form.action == "publish" else None
     if after == before:
         raise Rejected(409, "NO_CHANGE")
-    grants = [r[0] for r in db.execute(
-        "SELECT epoch FROM home_operation_grants WHERE operation=? ORDER BY epoch", (form.operation,))]
     plans, runs = db.execute("""SELECT count(*) FILTER(WHERE run_id IS NULL AND expires>?), count(run_id)
         FROM home_inbox_plans WHERE operation=?""", (time.time(), form.operation)).fetchone()
-    impact = dict(grants=len(grants), unsubmitted_plans=plans, accepted_runs=runs)
+    impact = dict(unsubmitted_plans=plans, accepted_runs=runs)
     result = dict(operation=form.operation, revision=revision, action=form.action,
                   before_version=before, after_version=after, impact=impact)
-    return {**result, "preview_digest": _version(result, grants)}
+    return {**result, "preview_digest": _version(result)}
 
 
 def manage(inbox, token, form=None):

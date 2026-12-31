@@ -11,11 +11,11 @@ from urllib.parse import urlsplit
 
 import pytest
 
-from .conftest import bearer
+from .conftest import bearer, business
 from .test_catalog import admin, approve_voice, beer, change, identities, managed
-from .test_inbox import change as grant_inbox, intent as store, confirm, lookup, offers, submit, upload
+from .test_inbox import intent as store, confirm, lookup, offers, submit, upload
 from .test_managed_transcription import until, voice
-from .test_minutes import brew, grant, setup_nodes
+from .test_minutes import brew, meeting, setup_nodes
 
 NAS = {"material": "audio", "destination": "家庭 NAS（录音原件）"}
 
@@ -34,12 +34,11 @@ def configured(monkeypatch):
     monkeypatch.setenv("HOME_WEBDAV_ROOT", "archive")
 
 
-def test_recording_plans_bind_archive_but_model_grants_survive_storage_change(
+def test_recording_plans_bind_archive_and_storage_change_requires_new_plan(
         configured, brew, admin, beer, monkeypatch, nas_contract):
     with managed() as client:
         form = setup_nodes(client, admin, beer)
-        grant(client, admin)
-        audio, minutes = offers(client, beer)
+        audio, minutes = [op for op in business(client, beer) if op["id"] in nas_contract]
         prior = []
         for op in (audio, minutes):
             example = nas_contract[op["id"]]
@@ -53,7 +52,7 @@ def test_recording_plans_bind_archive_but_model_grants_survive_storage_change(
             prior.append(plan)
     monkeypatch.setenv("HOME_WEBDAV_ROOT", "new-archive")
     with managed() as client:
-        assert [op["id"] for op in offers(client, beer)] == ["audio.transcribe", "meeting.minutes"]
+        assert {"audio.transcribe", "meeting.minutes"} <= {op["id"] for op in business(client, beer)}
         for plan in prior:
             assert upload(client, beer, plan).json()["code"] == "OFFER_CHANGED"
 
@@ -64,7 +63,7 @@ def test_incomplete_config_or_reused_credentials_hide_new_recordings(
     monkeypatch.setenv("HOME_WEBDAV_PASSWORD", admin if missing else "")
     with managed() as client:
         approve_voice(client, admin)
-        assert offers(client, beer) == []
+        assert business(client, beer) == []
 
 
 @pytest.fixture
@@ -136,8 +135,7 @@ def dav(configured, monkeypatch):
 def approved(client, admin, beer, minutes=False):
     form = setup_nodes(client, admin, beer)
     if minutes:
-        grant(client, admin)
-        form.update(operation="meeting.minutes", offer_revision=offers(client, beer)[1]["offer_revision"])
+        form.update(operation="meeting.minutes", offer_revision=meeting(client, beer)["offer_revision"])
     plan = client.post("/v1/plans", headers=beer, json=form).json()
     assert confirm(client, beer, plan).status_code == 200
     return plan, form | {"plan_id": plan["plan_id"], "request_id": "run-1"}
@@ -232,7 +230,6 @@ def test_revoke_during_readback_prevents_publish_and_dispatch(dav, brew, voice, 
 
 def test_inbox_store_remains_local_only(dav, identities, admin, beer):
     with managed() as client:
-        assert grant_inbox(client, admin).status_code == 200
         [offer] = offers(client, beer)
         plan = client.post("/v1/plans", headers=beer, json=store(offer)).json()
         assert NAS not in plan["disclosures"]

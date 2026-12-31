@@ -5,9 +5,7 @@ from fastapi.testclient import TestClient
 
 from home_service.identity import IdentityStore, create_managed_app
 
-from .conftest import bearer
-
-ADMIN = "/admin/v1/inbox"
+from .conftest import bearer, revoke
 
 
 @pytest.fixture
@@ -37,33 +35,24 @@ def client(identities):
         yield c
 
 
-def change(client, admin, revision=0, action="grant", target="work"):
-    return client.post(f"{ADMIN}/{action}", headers=bearer(admin),
-                       json={"revision": revision, "app": "beer", "target": target})
-
-
 def offers(client, device):
     return client.get("/v1/capabilities", headers=device).json()["operations"]
 
 
-def test_only_granted_app_and_paired_target_can_see_inbox(client, identities, admin, device):
-    assert offers(client, device) == []
-    assert client.get(ADMIN, headers=device).status_code == 403
-    assert client.get(ADMIN, headers=bearer(admin)).json() == {"revision": 0, "grants": []}
-    assert change(client, admin).json() == {"revision": 1, "grants": [{"app": "beer", "target": "work"}]}
+def test_paired_device_can_only_use_its_own_targets(client, identities, admin, device):
     [offer] = offers(client, device)
     assert offer["id"] == "inbox.store" and offer["state"] == "ready"
-    assert offer["delivery_targets"] == ["work"] and offer["approval"] == "per_run"
+    assert offer["delivery_targets"] == ["other", "work"] and offer["approval"] == "per_run"
     for app, target in [("agent", "work"), ("beer", "other")]:
-        assert offers(client, bearer(identities.approve_device(admin, app=app, targets=[target]))) == []
-    assert change(client, admin, 0, "revoke").status_code == 409
-    assert change(client, admin, 1, "revoke").status_code == 200
-    assert offers(client, device) == []
+        [other] = offers(client, bearer(identities.approve_device(admin, app=app, targets=[target])))
+        assert other["delivery_targets"] == [target]
+    assert offers(client, bearer(identities.approve_device(admin, app="beer", targets=[]))) == []
+    revoke(client, admin, device)
+    assert client.get("/v1/capabilities", headers=device).status_code == 401
 
 
 @pytest.fixture
-def offer(client, admin, device):
-    assert change(client, admin).status_code == 200
+def offer(client, device):
     return offers(client, device)[0]
 
 
@@ -92,7 +81,7 @@ def test_plan_discloses_local_only_and_confirmation_binds_metadata(client, devic
     assert plan["disclosures"] == [{"material": "file", "destination": "home 本机收件箱"}]
     assert plan["expires_in_seconds"] == 300 and plan["retention"] == "until_manual_removal"
     for change_to, status in [
-        ({"delivery_target": "other"}, 403), ({"device_id": "fake"}, 400),
+        ({"delivery_target": "missing"}, 403), ({"device_id": "fake"}, 400),
         ({"input": {**ORIGINAL, "bytes": True}}, 400), ({"options": {"url": "https://example.invalid"}}, 400),
         ({"offer_revision": "a" * 64}, 409), ({"input": {**ORIGINAL, "filename": "../example"}}, 400),
     ]:
@@ -100,10 +89,8 @@ def test_plan_discloses_local_only_and_confirmation_binds_metadata(client, devic
     assert confirm(client, device, plan, approved=1).status_code == 400
     assert confirm(client, device, plan, plan_digest="a" * 64).status_code == 409
     assert confirm(client, device, plan).json() == {"state": "confirmed"}
-    assert change(client, admin, 1, "revoke").status_code == 200
-    assert confirm(client, device, plan).status_code == 403
-    assert change(client, admin, 2).status_code == 200
-    assert confirm(client, device, plan).json()["code"] == "OFFER_CHANGED"
+    revoke(client, admin, device)
+    assert confirm(client, device, plan).status_code == 401
 
 
 def upload(client, device, plan, content=b"original", request_id="up-1"):
@@ -247,10 +234,10 @@ def test_midstream_revoke_blocks_remaining_body_and_does_not_publish(client, dev
         yield b"ori"
         assert lookup(client, device) == [{"status": "uploading"}]
         assert upload(client, device, plan).json()["code"] == "UPLOAD_IN_PROGRESS"
-        assert change(client, admin, 1, "revoke").status_code == 200
-        assert client.get("/v1/files?request_id=up-1", headers=device).status_code == 403
+        revoke(client, admin, device)
+        assert client.get("/v1/files?request_id=up-1", headers=device).status_code == 401
         yield b"gi"
-        raise AssertionError("must stop consuming after grant is revoked")
+        raise AssertionError("must stop consuming after device is revoked")
 
     async def send():
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=client.app),
@@ -338,8 +325,9 @@ def test_unbound_plan_limit_is_per_device(client, identities, admin, device, off
     assert client.post("/v1/plans", headers=other, json=intent(offers(client, other)[0])).status_code == 200
 
 
-def test_expanded_scope_cannot_reuse_uploaded_plan(client, device, admin, submission):
-    assert change(client, admin, 1, target="other").status_code == 200
+def test_changed_scope_cannot_reuse_uploaded_plan(client, device, identities, submission):
+    with identities.transaction() as db:
+        db.execute("UPDATE home_devices SET targets='[\"work\"]'")
     assert submit(client, device, submission).json()["code"] == "OFFER_CHANGED"
     assert lookup(client, device, "runs", "run-1") == []
 

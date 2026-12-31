@@ -5,8 +5,8 @@ from fastapi.testclient import TestClient
 
 from home_service.identity import create_managed_app
 
-from .conftest import bearer
-from .test_inbox import (ORIGINAL, admin, change, client, device, identities, offer, plan,
+from .conftest import bearer, revoke
+from .test_inbox import (ORIGINAL, admin, client, device, identities, offer, plan,
                          submission, submit)
 
 
@@ -56,9 +56,9 @@ def test_listing_is_private_even_for_devices_with_same_app_and_target(client, de
         other = bearer(identities.approve_device(admin, app=app, targets=["work"]))
         assert listed(client, other) == []
         assert result(client, other, run).status_code == 403
-    assert change(client, admin, 1, "revoke").status_code == 200
-    assert listed(client, device) == []
-    assert result(client, device, run).status_code == 403
+    revoke(client, admin, device)
+    assert client.get("/v1/deliveries", headers=device).status_code == 401
+    assert result(client, device, run).status_code == 401
 
 
 def test_admin_sees_revocation_before_first_listing_without_registering_delivery(client, device, admin, run):
@@ -107,8 +107,8 @@ def test_only_owner_can_download_verified_bytes(client, device, admin, identitie
     private.write_bytes(b"original")
     local.symlink_to(private)
     assert client.get(path, headers=device).status_code == 503
-    assert change(client, admin, 1, "revoke").status_code == 200
-    assert client.get(path, headers=device).status_code == 403
+    revoke(client, admin, device)
+    assert client.get(path, headers=device).status_code == 401
 
 
 def test_stream_rechecks_authorization_between_chunks(client, device, admin, offer):
@@ -135,7 +135,7 @@ def test_stream_rechecks_authorization_between_chunks(client, device, admin, off
         nonlocal received
         if message.get("body"):
             if not received:
-                assert change(client, admin, 1, "revoke").status_code == 200
+                revoke(client, admin, device)
             received += len(message["body"])
 
     asyncio.run(client.app(scope, receive, send))
@@ -187,10 +187,8 @@ def claim(client, device, delivery):
     return client.get("/v1/deliveries/" + delivery["delivery_id"] + "/result", headers=device)
 
 
-def test_only_admin_can_deliver_to_a_second_approved_target(client, device, admin, run, manifest):
+def test_only_admin_can_deliver_to_a_second_paired_target(client, device, admin, identities, run, manifest):
     assert approve(client, device, run, device).status_code == 403
-    assert approve(client, bearer(admin), run, device).status_code == 403
-    assert change(client, admin, 1, target="other").status_code == 200
     assert listed(client, device, target="other") == []
     assert approve(client, bearer(admin), run, device, manifest_version=2).status_code == 409
     created = approve(client, bearer(admin), run, device)
@@ -206,7 +204,8 @@ def test_only_admin_can_deliver_to_a_second_approved_target(client, device, admi
     assert client.get(content(copy), headers=device).content == b"original"
     assert ack(client, device, copy).json()["receipt_id"] != first["receipt_id"]
     assert client.get(content(manifest), headers=device).content == b"original"
-    assert change(client, admin, 2, "revoke", target="other").status_code == 200
+    with identities.transaction() as db:
+        db.execute("UPDATE home_devices SET targets='[\"work\"]'")
     assert claim(client, device, second).status_code == 403
     assert client.get(content(copy), headers=device).status_code == 403
     assert ack(client, device, copy).status_code == 403
@@ -256,7 +255,6 @@ def test_expiry_is_visible_and_never_destroys_receipts_or_files(client, admin, m
     monkeypatch.setattr(time, "time", lambda: now)
     pair = exchange(client, approved(client, bearer(admin))).json()
     user = bearer(pair["session"])
-    assert change(client, admin).status_code == 200
     form = intent(offers(client, user)[0])
     plan = client.post("/v1/plans", headers=user, json=form).json()
     assert confirm(client, user, plan).status_code == 200
@@ -282,7 +280,6 @@ def test_expiry_is_visible_and_never_destroys_receipts_or_files(client, admin, m
 
 def test_listing_accepts_full_target_identifier_but_no_ambiguous_scope(client, device, admin, identities, run):
     target = "archive.a"
-    assert change(client, admin, 1, target=target).status_code == 200
     user = bearer(identities.approve_device(admin, app="beer", targets=[target]))
     response = approve(client, bearer(admin), run, user, target=target)
     assert response.status_code == 200

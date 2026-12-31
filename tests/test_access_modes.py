@@ -5,7 +5,7 @@ from pathlib import Path
 import httpx
 import pytest
 
-from .conftest import bearer
+from .conftest import bearer, business
 from .test_catalog import ADMIN, CATALOG, admin, beer, change, identities, managed
 from .test_managed_transcription import prepare, submit, until, voice
 
@@ -77,12 +77,11 @@ def test_switching_mode_revokes_prior_approval_and_records_mode(monkeypatch, voi
     voice.authorization = None
     voice.mode_headers = {"X-Node-Access-Mode": "local"}
     with managed() as client:
-        assert client.get(CATALOG, headers=beer).json()["operations"] == []
+        assert business(client, beer) == []
         assert not voice.calls
         change(client, admin, "add", 5)
         change(client, admin, "test", 6)
         change(client, admin, "approve", 7)
-        change(client, admin, "grant", 8, app="beer", target="work")
         assert submit(client, beer, pending).status_code == 409
         assert "/v1/files" not in voice.calls
     with identities.transaction(write=False) as db:
@@ -243,4 +242,4 @@ def test_mode_changed_after_approval_stops_upload_without_retry(monkeypatch, voi
         result = until(client, beer, run, lambda r: r["status"] == "waiting" or "/v1/files" in voice.calls)
         assert result["reason"] == "node_unverified"
         assert voice.calls == ["/v1/health", "/v1/models", CATALOG]
-        assert client.get(CATALOG, headers=beer).json()["operations"][0]["state"] == "unavailable"
+        assert business(client, beer)[0]["state"] == "unavailable"

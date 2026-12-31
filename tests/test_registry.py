@@ -2,6 +2,7 @@
 
 import pytest
 
+from .conftest import bearer, business
 from .test_catalog import CATALOG, admin, approve_voice, beer, change, identities, managed
 from .test_managed_transcription import voice
 
@@ -34,17 +35,17 @@ def test_change_withdrawal_and_reappearance_require_specific_review(voice, admin
         speech = {"capability": "speech.transcribe"}
         change(client, admin, "accept", 4, status=409, **speech)
         change(client, admin, "accept", 5, **speech)
-        [offer] = client.get(CATALOG, headers=beer).json()["operations"]
+        [offer] = business(client, beer)
         assert offer["state"] == "ready" and offer["input"]["max_bytes"] == 5000
         change(client, admin, "withdraw", 6, **speech)
         review = change(client, admin, "test", 7)
         assert review["capabilities"][0]["approval"] == "withdrawn"
-        assert client.get(CATALOG, headers=beer).json()["operations"][0]["state"] == "unavailable"
+        assert business(client, beer)[0]["state"] == "unavailable"
         change(client, admin, "accept", 8, **speech)
         assert intent(client, beer)["offer_revision"] != offer["offer_revision"]
         voice.manifest.update(revision=9, capabilities=[])
         assert change(client, admin, "test", 9)["removed"] == ["speech.transcribe"]
-        assert client.get(CATALOG, headers=beer).json()["operations"][0]["state"] == "unavailable"
+        assert business(client, beer)[0]["state"] == "unavailable"
         voice.manifest.update(revision=10, capabilities=[voice.capability])
         assert change(client, admin, "test", 10)["capabilities"][0]["approval"] == "pending"
         voice.manifest.update(revision=11)
@@ -118,7 +119,7 @@ def test_brew_checks_scoped_token_and_never_publishes_unmapped_capabilities(iden
         manifest["capabilities"][2]["requires"][0]["placement"] = "anywhere"
         review = change(client, admin, "test", review["revision"], node="brew")
         assert [c["supported"] for c in review["capabilities"]] == [True, True, False]
-        assert client.get(CATALOG, headers=beer).json()["operations"] == []
+        assert business(client, beer) == []
         manifest["revision"] += 1
         manifest["capabilities"] = [
             {"id": "link.resolve", "major": 1, "binding": "brew.resolve.v1", "execution": "sync",
@@ -138,7 +139,7 @@ def test_brew_checks_scoped_token_and_never_publishes_unmapped_capabilities(iden
         assert not any(c["supported"] for c in review["capabilities"])
         change(client, admin, "pause", review["revision"], node="brew")
     with managed() as restarted:
-        assert restarted.get(CATALOG, headers=beer).json()["operations"] == []
+        assert business(restarted, beer) == []
 
 
 def test_revision_anomalies_freeze_until_admin_resolves(voice, admin, beer):
@@ -147,7 +148,7 @@ def test_revision_anomalies_freeze_until_admin_resolves(voice, admin, beer):
         voice.capability["ready"] = False
         review = change(client, admin, "test", 4)
         assert review["capabilities"][0]["approval"] == "approved"
-        assert client.get(CATALOG, headers=beer).json()["operations"][0]["state"] == "unavailable"
+        assert business(client, beer)[0]["state"] == "unavailable"
         voice.capability["ready"] = True
         voice.capability["limits"]["max_upload_bytes"] = 2468
         assert change(client, admin, "test", 5)["conflict"] == "revision_reused"
@@ -156,11 +157,10 @@ def test_revision_anomalies_freeze_until_admin_resolves(voice, admin, beer):
         change(client, admin, "approve", 7, status=409)
         assert change(client, admin, "resolve", 7)["state"] == "pending"
         change(client, admin, "approve", 8)
-        assert client.get(CATALOG, headers=beer).json()["operations"] == []
-        change(client, admin, "grant", 9, app="beer", target="work")
+        assert business(client, beer)[0]["state"] == "ready"
         voice.manifest["revision"] -= 1
-        assert change(client, admin, "test", 10)["conflict"] == "revision_rollback"
-        assert client.get(CATALOG, headers=beer).json()["operations"][0]["state"] == "unavailable"
+        assert change(client, admin, "test", 9)["conflict"] == "revision_rollback"
+        assert business(client, beer)[0]["state"] == "unavailable"
 
 
 def test_drain_recovers_original_job_even_after_declaration_withdrawal(voice, admin, beer):
@@ -172,7 +172,7 @@ def test_drain_recovers_original_job_even_after_declaration_withdrawal(voice, ad
         until(client, beer, run, lambda _: voice.block in voice.calls)
         draining = change(client, admin, "drain", 4)
         assert draining["state"] == "draining" and draining["bound_jobs"] == 1
-        assert client.get(CATALOG, headers=beer).json()["operations"][0]["state"] == "unavailable"
+        assert business(client, beer)[0]["state"] == "unavailable"
         voice.manifest.update(revision=8, capabilities=[])
         change(client, admin, "test", 5)
     voice.status = "succeeded"
@@ -188,11 +188,11 @@ def test_restart_reprobes_native_connection_without_client_polling(voice, admin,
         previous = client.get(CATALOG, headers=beer).headers["etag"]
         for _ in range(3):
             assert client.get(CATALOG, headers={**beer, "If-None-Match": previous}).status_code == 304
-        assert voice.calls.count(CATALOG) == 1
+        assert voice.calls.count(CATALOG) == 2
     voice.manifest.update(revision=8, capabilities=[])
     with managed() as restarted:
         result = restarted.get(CATALOG, headers={**beer, "If-None-Match": previous})
-        assert result.status_code == 200 and voice.calls.count(CATALOG) == 2
+        assert result.status_code == 200 and voice.calls.count(CATALOG) == 3
         assert result.json()["operations"][0]["state"] == "unavailable"
 
 
@@ -205,7 +205,7 @@ def test_dispatch_discovery_freezes_catalog_without_waiting_for_timer(voice, adm
         run = submit(client, beer, form).json()
         until(client, beer, run, lambda r: r["status"] == "waiting" or "/v1/files" in voice.calls)
         assert "/v1/files" not in voice.calls
-        [offer] = client.get(CATALOG, headers=beer).json()["operations"]
+        [offer] = business(client, beer)
         assert offer["state"] == "unavailable"
 
 
@@ -219,8 +219,8 @@ def test_conflicting_identity_never_sends_another_token_or_replaces_owner(voice,
         conflict = change(client, admin, "test", 1, node="brew")
         assert conflict["health"] == "failed" and conflict["problem"] == "duplicate_instance"
         change(client, admin, "approve", 2, node="brew", status=409)
-        assert client.get(CATALOG, headers=beer).json()["operations"][0]["state"] == "ready"
-        assert voice.calls == ["/v1/health", "/v1/models", "/v1/capabilities"]
+        assert business(client, beer)[0]["state"] == "ready"
+        assert voice.calls == ["/v1/health", "/v1/models", "/v1/capabilities"] * 2
 
 
 def test_corrupt_or_privileged_responses_never_enable_static_fallback(voice, admin, beer):
@@ -228,7 +228,7 @@ def test_corrupt_or_privileged_responses_never_enable_static_fallback(voice, adm
         approve_voice(client, admin)
         voice.errors[CATALOG] = 401
         assert change(client, admin, "test", 4)["health"] == "failed"
-        assert client.get(CATALOG, headers=beer).json()["operations"][0]["state"] == "unavailable"
+        assert business(client, beer)[0]["state"] == "unavailable"
         voice.manifest.update(revision=8)
         voice.capability["binding"] = "scoped-token"
         bad = change(client, admin, "test", 5)
@@ -245,7 +245,7 @@ def test_corrupt_or_privileged_responses_never_enable_static_fallback(voice, adm
         voice.capability["major"] = 1
         voice.manifest["instance_id"] = "reinstalled"
         assert change(client, admin, "test", 9)["health"] == "failed"
-        assert voice.calls.count("/v1/models") == voice.calls.count("/v1/health") == 7
+        assert voice.calls.count("/v1/models") == voice.calls.count("/v1/health") == 8
 
 
 def test_management_displays_pending_diffs_and_drain_controls(admin, voice):
@@ -255,23 +255,21 @@ def test_management_displays_pending_diffs_and_drain_controls(admin, voice):
         assert not any(text in html for text in ("innerHTML", "scoped-token", "voice-a"))
 
 
-def test_registration_must_not_pre_authorize_pending_or_frozen_speech(voice, admin):
+def test_pending_or_frozen_speech_is_never_ready(voice, admin, beer):
     with managed() as client:
         change(client, admin, "add", 0)
         voice.manifest["capabilities"] = []
         change(client, admin, "test", 1)
-        approved = change(client, admin, "approve", 2)
-        assert not approved["can_grant"]
-        change(client, admin, "grant", 3, app="beer", target="work", status=409)
+        change(client, admin, "approve", 2)
+        assert business(client, beer)[0]["state"] == "unavailable"
         voice.manifest.update(revision=8, capabilities=[voice.capability])
         change(client, admin, "test", 3)
-        change(client, admin, "grant", 4, app="beer", target="work", status=409)
-        accepted = change(client, admin, "accept", 4, capability="speech.transcribe")
-        assert accepted["can_grant"]
-        change(client, admin, "grant", 5, app="beer", target="work")
+        assert business(client, beer)[0]["state"] == "unavailable"
+        change(client, admin, "accept", 4, capability="speech.transcribe")
+        assert business(client, beer)[0]["state"] == "ready"
         voice.manifest.update(revision=7)
-        change(client, admin, "test", 6)
-        change(client, admin, "grant", 7, app="beer", target="more", status=409)
+        change(client, admin, "test", 5)
+        assert business(client, beer)[0]["state"] == "unavailable"
 
 
 def test_reading_old_job_detects_withdrawal_without_renewing_health(voice, admin, beer):
@@ -285,7 +283,7 @@ def test_reading_old_job_detects_withdrawal_without_renewing_health(voice, admin
         voice.manifest.update(revision=8, capabilities=[])
         voice.block = None
         until(client, beer, run, lambda r: r["status"] == "succeeded")
-        assert client.get(CATALOG, headers=beer).json()["operations"][0]["state"] == "unavailable"
+        assert business(client, beer)[0]["state"] == "unavailable"
 
 
 def test_periodic_checks_suspend_immediately_and_recover_after_two_successes(voice, admin, beer, monkeypatch):
@@ -305,7 +303,7 @@ def test_periodic_checks_suspend_immediately_and_recover_after_two_successes(voi
                 time.sleep(.01)
 
         def state():
-            return client.get(CATALOG, headers=beer).json()["operations"][0]["state"]
+            return business(client, beer)[0]["state"]
 
         wait_until(lambda: state() == "unavailable")
         initial = voice.calls.count(CATALOG)
@@ -324,11 +322,11 @@ def test_unsupported_new_major_cannot_be_approved_or_disable_unrelated_operation
         review = change(client, admin, "test", 4)
         assert review["health"] == "healthy"
         assert review["capabilities"][1]["approval"] == "pending"
-        assert client.get(CATALOG, headers=beer).json()["operations"][0]["state"] == "ready"
+        assert business(client, beer)[0]["state"] == "ready"
         change(client, admin, "accept", 5, capability="speech.new", status=409)
 
 
-def test_concurrent_grant_cannot_erase_withdrawal(voice, admin, beer):
+def test_concurrent_change_cannot_erase_withdrawal(voice, admin, beer):
     import time
     from concurrent.futures import ThreadPoolExecutor
 
@@ -339,18 +337,17 @@ def test_concurrent_grant_cannot_erase_withdrawal(voice, admin, beer):
         probe = pool.submit(change, client, admin, "test", 4, status=409)
         try:
             deadline = time.monotonic() + 3
-            while voice.calls.count(CATALOG) != 2:
+            while voice.calls.count(CATALOG) != 3:
                 assert time.monotonic() < deadline
                 time.sleep(.01)
-            change(client, admin, "grant", 4, app="beer", target="other")
+            change(client, admin, "pause", 4)
         finally:
             voice.block = None
         probe.result()
-        assert client.get(CATALOG, headers=beer).json()["operations"][0]["state"] == "unavailable"
+        assert business(client, beer)[0]["state"] == "unavailable"
         voice.manifest.update(revision=9, capabilities=[voice.capability])
         latest = change(client, admin, "test", 6)
         assert latest["capabilities"][0]["approval"] == "pending"
-        assert len(latest["grants"]) == 2
 
 
 @pytest.mark.parametrize("local, deny_old_read", [(False, False), (False, True), (True, False), (True, True)])
@@ -400,16 +397,14 @@ def test_switch_default_keeps_old_jobs_read_only_on_draining_instance(
 
     monkeypatch.setattr(httpx, "AsyncHTTPTransport", lambda **_: httpx.MockTransport(respond))
     with managed() as client:
-        assert client.get(CATALOG, headers=beer).json()["operations"] == [] and not new_calls
+        assert business(client, beer) == [] and not new_calls
         rows = client.get(ADMIN, headers=bearer(admin)).json()["connections"]
         assert rows[-1]["node"] == "beebox_drain" and rows[-1]["bound_jobs"] == 1
         change(client, admin, "approve", rows[-1]["revision"], node="beebox_drain", status=409)
         change(client, admin, "add", 6)
         change(client, admin, "test", 7)
-        change(client, admin, "grant", 8, app="beer", target="work", status=409)
         change(client, admin, "approve", 8)
-        change(client, admin, "grant", 9, app="beer", target="work")
-        assert client.get(CATALOG, headers=beer).json()["operations"][0]["state"] == "ready"
+        assert business(client, beer)[0]["state"] == "ready"
     voice.block = None
     if deny_old_read:
         voice.errors["/v1/jobs/job-42"] = 403
@@ -422,7 +417,7 @@ def test_switch_default_keeps_old_jobs_read_only_on_draining_instance(
             until(restarted, beer, run, lambda r: r["status"] == "succeeded")
             assert "/v1/jobs/job-42/exports/md" in voice.calls
         assert not any(path.startswith("/v1/jobs") for path in new_calls)
-        assert restarted.get(CATALOG, headers=beer).json()["operations"][0]["state"] == "ready"
+        assert business(restarted, beer)[0]["state"] == "ready"
 
 
 @pytest.mark.parametrize("withdrawn, approved", [(True, True), (False, True), (True, False)])
@@ -459,7 +454,7 @@ def test_rotated_admin_probe_keeps_only_withdrawal_evidence(
         if not approved:
             change(client, new_admin, "approve", row["revision"], capabilities=["speech.transcribe"], status=409)
             return
-        assert client.get(CATALOG, headers=beer).json()["operations"][0]["state"] == "unavailable"
+        assert business(client, beer)[0]["state"] == "unavailable"
         assert row["removed"] == ["speech.transcribe"]
         with identities.transaction(write=False) as db:
             actor, = db.execute("SELECT actor FROM home_connection_audit ORDER BY event_id DESC LIMIT 1").fetchone()
@@ -467,7 +462,7 @@ def test_rotated_admin_probe_keeps_only_withdrawal_evidence(
         voice.manifest.update(revision=9, capabilities=[voice.capability])
         latest = change(client, new_admin, "test", row["revision"])
         assert latest["capabilities"][0]["approval"] == "pending"
-        assert client.get(CATALOG, headers=beer).json()["operations"][0]["state"] == "unavailable"
+        assert business(client, beer)[0]["state"] == "unavailable"
 
 
 def test_resolving_background_conflict_does_not_clear_business_denial(voice, admin, beer):
@@ -494,7 +489,6 @@ def test_resolving_background_conflict_does_not_clear_business_denial(voice, adm
         assert pending["health"] == "failed" and pending["problem"] == "business_denied"
         checked = change(restarted, admin, "test", pending["revision"])
         assert checked["health"] == "healthy" and "problem" not in checked
-        approved = change(restarted, admin, "approve", checked["revision"])
-        change(restarted, admin, "grant", approved["revision"], app="beer", target="work")
-        assert restarted.get(CATALOG, headers=beer).json()["operations"][0]["state"] == "ready"
+        change(restarted, admin, "approve", checked["revision"])
+        assert business(restarted, beer)[0]["state"] == "ready"
         assert voice.calls.count("/v1/files") == 1 and "/v1/jobs" not in voice.calls
