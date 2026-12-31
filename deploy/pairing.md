@@ -35,16 +35,18 @@ FROM home_pairing_audit ORDER BY event_id DESC LIMIT 100;
 | `POST /admin/v1/pairings/{id}/approve` | 仅管理员。相对早期草案，除 `check_code` 外必须显式提交 `app`、`targets`。漏填返回 400，应用或核对码不符返回 403，空数组表示不授予任何目标。只返回 `approved` 状态。 |
 | `POST /admin/v1/pairings/{id}/deny` | 仅管理员。无正文，返回 `denied` 状态。批准与拒绝只有首次决定有效，重复决定返回 409。 |
 | `POST /v1/pairings/{id}/exchange` | 仅用申请时的 `proof`，无正文。未决时 409 `PENDING`，太快时 429 `SLOW_DOWN`，后续间隔增加 5 秒。按 `Retry-After` 秒数等待。核对码或其他申请证明返回 403。拒绝、过期、重复领取分别为 403 `DENIED`、410 `EXPIRED`、409 `ALREADY_CLAIMED`，均应停止。 |
-| `POST /v1/sessions/refresh` | 仅用上一次成功取得的 `refresh`，无正文。原设备、应用和目标不变。单设备每分钟最多 5 次，最多保留 8192 个仍在原有效期内的旧续期摘要，达到限制时返回 429 且不消费凭据。过期摘要在下次有效续期时清理。 |
+| `POST /v1/sessions/refresh` | 仅用上一次成功取得的 `refresh`，无正文。用 `Idempotency-Key` 头带续期编号，由设备为每次续期新生成 32 字节随机数并编码为 43 个 base64url 字符。格式不符或重复时返回 400，不消费凭据。原设备、应用和目标不变。单设备每分钟最多 5 次，最多保留 8192 个仍在原有效期内的旧续期摘要，达到限制时返回 429 且不消费凭据。过期摘要在下次有效续期时清理。 |
 | `POST /admin/v1/devices/{id}/revoke` | 仅管理员。无正文，幂等返回 `revoked` 状态。设备被撤销后身份读取、目录访问与续期均返回 401。 |
 
 领取、续期成功返回 `home_id`、`device_id`、`app`、`session`、`refresh`、`expires_in_seconds=900` 和 `refresh_expires_in_seconds=2592000`。核验实例、应用和安装绑定后原子替换系统安全存储。设备用 `session` 访问 `GET /v1/identity` 查看实际批准的目标。服务端不从续期正文、查询参数或申请者身份声明获取权限。
 
-[OAuthLib 的 BearerToken.create_token](https://oauthlib.readthedocs.io/en/latest/_modules/oauthlib/oauth2/rfc6749/tokens.html) 在领取与续期的写事务里签发两种凭据，采用库的随机生成器，每份在保留前缀后独立生成 48 个字母或数字。库按配置给出会话寿命，续期时执行默认轮换策略。30 天续期寿命是 home 提供的扩展字段。home 按签发结果写入摘要和截止时间，负责核对申请证明、授权范围、一次领取、重放检测和整组撤销。仅传入服务端构造的签发上下文，对外仍使用自定义 v1 接口。
+[OAuthLib 的 BearerToken.create_token](https://oauthlib.readthedocs.io/en/latest/_modules/oauthlib/oauth2/rfc6749/tokens.html) 在领取与续期的写事务里签发两种凭据，采用库的随机生成器，每份在保留前缀后独立生成 48 个字母或数字。带续期编号时，两种凭据改用旧续期凭据作密钥，对用途和编号计算 HMAC-SHA256，库中仍只存摘要，表结构不变。库按配置给出会话寿命，续期时执行默认轮换策略。30 天续期寿命是 home 提供的扩展字段。home 按签发结果写入摘要和截止时间，负责核对申请证明、授权范围、一次领取、重放检测和整组撤销。仅传入服务端构造的签发上下文，对外仍使用自定义 v1 接口。
 
-**续期必须串行**。成功后旧会话和旧续期立即失效。30 天内未续期需要重新配对。重复使用仍在原有效期内的已轮换凭据会撤销该安装的整组会话和续期，原因记录为 `refresh_replay`。超时或丢响应后不要盲目重试已提交的领取或续期，先核实本地安全存储和管理台，必要时撤销并重新配对。断网时暂停远程功能，不回退到明文或旧凭据。设计依据见 [RFC 8628 §3.5](https://www.rfc-editor.org/rfc/rfc8628.html#section-3.5) 和 [RFC 9700 §4.14](https://www.rfc-editor.org/rfc/rfc9700.html#section-4.14)，实际接口以本项目 v1 为准。
+**续期必须串行**。成功后旧会话和旧续期立即失效。30 天内未续期需要重新配对。重复使用仍在原有效期内的已轮换凭据会撤销该安装的整组会话和续期，原因记录为 `refresh_replay`。设备发出续期前先把续期编号和旧凭据一起写进安全存储。超时、崩溃或丢响应后，用原凭据和原编号重试，Home 返回同一组新凭据并重新计算有效期，重试不计入续期次数。新凭据已用于下一次续期、编号不同或没带编号时，仍按重放撤销。编号与凭据同样保密，不进日志。不带编号的续期照常可用，但丢响应后不能重试。领取丢响应后同样不要重试，核对管理台后撤销并重新配对。断网时暂停远程功能，不回退到明文或旧凭据。设计依据见 [RFC 8628 §3.5](https://www.rfc-editor.org/rfc/rfc8628.html#section-3.5) 和 [RFC 9700 §4.14](https://www.rfc-editor.org/rfc/rfc9700.html#section-4.14)，实际接口以本项目 v1 为准。
 
 ## 验证与回退
+
+升级时先更新 Home，再更新会带续期编号重试的设备。旧版 Home 忽略编号，会把重试当作重放并撤销设备，所以回退 Home 前要先回退这类设备。
 
 在仓库根目录执行 `uv run --frozen pytest -q tests/test_pairing.py tests/test_managed_contract.py tests/test_identities.py tests/test_managed_app.py` 和 `uv run --frozen pytest`。本地模拟和离线样例不证明部署有效。
 

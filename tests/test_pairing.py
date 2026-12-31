@@ -241,6 +241,63 @@ def test_refresh_race_revokes_compromised_installation(api, admin, store):
     assert device["state"] == "revoked" and device["reason"] == "refresh_replay"
 
 
+RENEWAL = "r" * 43
+
+
+def renew(api, token, key=RENEWAL):
+    return api.post(REFRESH, headers=bearer(token) | {"Idempotency-Key": key})
+
+
+def test_lost_renewal_reply_can_be_retried_with_same_key(api, admin, store, monkeypatch):
+    now = time.time()
+    monkeypatch.setattr(time, "time", lambda: now)
+    a = exchange(api, approved(api, admin)).json()
+    b = renew(api, a["refresh"]).json()
+    now += 7200
+    assert not store.authenticate(b["session"])
+    with TestClient(create_managed_app(), base_url="https://testserver") as other:
+        # 迟到或并发的同一请求也得到同一组凭据，不会让已收到的那组失效。
+        with ThreadPoolExecutor(4) as pool:
+            results = list(pool.map(lambda _: renew(other, a["refresh"]), range(4)))
+        assert [r.status_code for r in results] == [200] * 4
+        assert all(r.json() == b for r in results)
+        assert store.authenticate(b["session"]).device_id == a["device_id"]
+        c = renew(other, b["refresh"], "s" * 43).json()
+    assert len({t[k] for t in (a, b, c) for k in ("session", "refresh")}) == 6
+    assert store.authenticate(c["session"]) and not store.authenticate(b["session"])
+
+
+@pytest.mark.parametrize("case", ["other key", "no key", "already rotated"])
+def test_spent_refresh_without_matching_pending_renewal_still_revokes(api, admin, store, case):
+    a = exchange(api, approved(api, admin)).json()
+    b = renew(api, a["refresh"]).json()
+    if case == "already rotated":
+        b = renew(api, b["refresh"], "s" * 43).json()
+    retry = (api.post(REFRESH, headers=bearer(a["refresh"])) if case == "no key"
+             else renew(api, a["refresh"], "x" * 43 if case == "other key" else RENEWAL))
+    assert retry.status_code == 401
+    assert not store.authenticate(b["session"])
+    device, = api.get(LIST, headers=admin).json()["devices"]
+    assert device["reason"] == "refresh_replay"
+
+
+def test_revoked_device_cannot_retry_renewal(api, admin, store):
+    a = exchange(api, approved(api, admin)).json()
+    b = renew(api, a["refresh"]).json()
+    api.post(f"/admin/v1/devices/{a['device_id']}/revoke", headers=admin)
+    assert renew(api, a["refresh"]).status_code == 401
+    assert not store.authenticate(b["session"])
+
+
+def test_malformed_renewal_key_is_rejected_without_spending_token(api, admin):
+    a = exchange(api, approved(api, admin)).json()
+    for bad in ("", "short", "r" * 44, "~" * 43):
+        assert renew(api, a["refresh"], bad).status_code == 400
+    twice = [*bearer(a["refresh"]).items(), ("Idempotency-Key", RENEWAL), ("Idempotency-Key", RENEWAL)]
+    assert api.post(REFRESH, headers=twice).status_code == 400
+    assert renew(api, a["refresh"]).status_code == 200
+
+
 def test_refresh_bursts_back_off_without_spending_token(api, admin, monkeypatch):
     now = time.time()
     monkeypatch.setattr(time, "time", lambda: now)
