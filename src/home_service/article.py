@@ -9,6 +9,7 @@ import re
 import sqlite3
 import time
 import uuid
+from datetime import datetime
 from urllib.parse import parse_qs, urlsplit
 
 import httpx
@@ -292,6 +293,16 @@ def markdown(result, images):
     return "".join(parts) + plain(text)
 
 
+def published(result):
+    """页面写的发布时间格式不一，认不出就留空。"""
+    value = result.get("published_at")
+    try:
+        datetime.fromisoformat(value)
+    except (TypeError, ValueError):
+        return None
+    return value
+
+
 def checked_collection(url, original, result, job_id):
     identity = checked_page(url, original)
     site = original["platform"]
@@ -311,7 +322,8 @@ def checked_collection(url, original, result, job_id):
     if not isinstance(title, str) or not isinstance(author, str):
         raise Unverified
     source = dict(kind="link.url", url=url, platform=site, work_id=identity,
-                  canonical_url=original["canonical_url"], title=title, author=author, image_count=len(images))
+                  canonical_url=original["canonical_url"], title=title, author=author, image_count=len(images),
+                  published_at=published(original))
     return dict(source=source, text=markdown(result, images), images=images, job_id=job_id)
 
 

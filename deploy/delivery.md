@@ -116,3 +116,14 @@ home 在转写受理时固定目的地摘要，成功时登记待发记录。发
 ## 交付续期
 
 原提交设备可用无正文的 `POST /v1/deliveries/{delivery_id}/renew` 为自己未确认的交付重新计时 7 天，过期后仍可调用，返回该交付的列表项。已确认的交付返回 409 `ALREADY_ACKNOWLEDGED`。其他设备和管理员再交付的接收设备返回 403。
+
+## 播放录音原件
+
+提交录音的设备用 `GET /v1/runs/{run_id}/original` 读取原件，只适用于 `audio.transcribe` 和 `meeting.minutes`。其他设备（包括再交付的接收设备）返回 403，已撤销的设备返回 401。
+
+- 支持单个 `Range` 区间，返回 206 和 `Content-Range`，越界返回 416。多区间或无法识别的写法按整份返回 200。
+- `X-Content-SHA256` 是整份原件的摘要。Home 先读收件目录，首次读取和文件变化后核对大小与摘要，不符返回 409 `FILE_CHANGED`。
+- 收件目录里的原件已手动移除时，改读归档并重新核对。归档里也没有返回 404 `ORIGINAL_MISSING`，归档暂时连不上返回 503 `ARCHIVE_UNAVAILABLE`。
+- 录音已归档时，提交设备的交付清单带有 `archive.path`，值为归档根目录下的相对路径，不含存储地址。
+
+图文和整理链接的 `source.published_at` 是页面写明的发布时间（ISO 8601），读不到时为 null。

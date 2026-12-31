@@ -13,7 +13,7 @@ from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, TypeAdapter, ValidationError
 
-from . import minutes, operations, transcription
+from . import minutes, nas, operations, originals, transcription
 from .delivery_writer import DeliveryWriters, WriterRequest
 from .identity import bearer, current_device, is_current_admin
 from .inbox import FileId, InboxRoute, apply, empty_body
@@ -82,7 +82,8 @@ class Deliveries:
                 SELECT 1 FROM home_transcription_runs JOIN home_transcription_attempts USING(run_id,attempt)
                 WHERE run_id=p.run_id AND state='succeeded')))"""
 
-        self.visible = f"""SELECT d.*, p.size, p.file_id, p.sha256, p.operation, p.subtitles
+        self.visible = f"""SELECT d.*, p.size, p.file_id, p.sha256, p.operation, p.subtitles,
+                p.plan_id, p.format, p.archive_state
             FROM home_original_deliveries d JOIN ({self.source}) p ON p.run_id=d.run_id
             JOIN home_resource_owners a ON a.kind='artifact' AND a.resource_id=d.artifact_id
                 AND a.device_id=d.device_id AND a.target=d.target
@@ -292,6 +293,24 @@ class Deliveries:
             "X-Content-SHA256": part["sha256"], "X-Content-Type-Options": "nosniff",
         })
 
+    def recording(self, user, run_id, requested):
+        """只有提交录音的设备能取回原件。另行授权的再交付不含原件。"""
+        def authorize(db):
+            row = db.execute("""SELECT * FROM home_inbox_plans WHERE run_id=? AND ready=1
+                AND operation IN ('audio.transcribe','meeting.minutes')""", (run_id,)).fetchone()
+            if not row:
+                raise Rejected()
+            transcription.authorize_read(db, user, row)
+            return row
+
+        def recheck():
+            with self.store.transaction(write=False) as db:
+                authorize(db)
+
+        with self.store.transaction(write=False) as db:
+            row = authorize(db)
+        return originals.managed_audio(self.inbox, row, recheck, requested)
+
     def export(self, db, user, row, artifact_id):
         part = db.execute("""SELECT * FROM home_delivery_parts p
             JOIN home_transcription_outputs o USING(role)
@@ -441,7 +460,10 @@ def manifest(db, row):
         roles = {part["role"] for part in parts}
         if meta["primary"] not in roles or ("missing" in meta and roles != meta["media"].keys()):
             raise Rejected(409, "FILE_CHANGED")
-        return {"run_id": row["run_id"], "manifest_version": row["manifest_version"],
+        # 归档位置只给提交者，写相对路径，不含存储地址。
+        archive = ({"archive": {"path": f"{nas.PREFIX}/{row['plan_id']}.{row['format']}"}}
+                   if row["archive_state"] == "stored" and row["approved_at"] is None else {})
+        return {**archive, "run_id": row["run_id"], "manifest_version": row["manifest_version"],
                 "target": row["target"], "delivery_id": row["delivery_id"],
                 "source": meta["source"], "expires_at": expiry,
                 "artifacts": [{"id": p["artifact_id"], "role": p["role"], "media_type": meta["media"][p["role"]],
@@ -461,6 +483,7 @@ def mount_delivery(root, admin_app, device_app, inbox):
         return management_page(request, "runs.html")
 
     deliveries = inbox.deliveries = Deliveries(inbox)
+    inbox.remote, inbox.checked = originals.RemoteCopy(), {}
     device = APIRouter(route_class=InboxRoute)
     admin = APIRouter(route_class=InboxRoute)
 
@@ -479,6 +502,10 @@ def mount_delivery(root, admin_app, device_app, inbox):
     @device.get("/runs/{run_id}/transcript", dependencies=fixed)
     def transcript(request: Request, run_id: str):
         return deliveries.transcript(request.state.principal, run_id)
+
+    @device.get("/runs/{run_id}/original", dependencies=fixed)
+    def original(request: Request, run_id: str):
+        return deliveries.recording(request.state.principal, run_id, request.headers.get("range"))
 
     @device.get("/runs/{run_id}/result", dependencies=fixed)
     def result(request: Request, run_id: str):

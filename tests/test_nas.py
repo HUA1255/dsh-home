@@ -1,5 +1,6 @@
 """托管 HTTPS 入口和隔离的 WebDAV、语音、内容服务。"""
 
+import hashlib
 import json
 import socket
 import sqlite3
@@ -10,6 +11,7 @@ from urllib.parse import urlsplit
 
 import pytest
 
+from .conftest import bearer
 from .test_catalog import admin, approve_voice, beer, change, identities, managed
 from .test_inbox import change as grant_inbox, intent as store, confirm, lookup, offers, submit, upload
 from .test_managed_transcription import until, voice
@@ -317,3 +319,70 @@ def test_startup_recovers_interrupted_upload_without_automatic_write(
         if content == b"original":
             assert result.json() == {"file_id": file_id}
         assert list(dav.files.values()) == [b"original"]
+
+
+def recorded(client, admin, beer):
+    plan, form = approved(client, admin, beer)
+    form["input"] = upload(client, beer, plan).json()
+    run = submit(client, beer, form).json()
+    until(client, beer, run, lambda result: result["status"] == "succeeded")
+    return plan, run["run_id"], form["input"]["file_id"]
+
+
+def test_submitting_device_can_play_the_original_by_run_with_ranges(dav, brew, voice, admin, beer, identities):
+    voice.status = "succeeded"
+    with managed() as client:
+        plan, run, _ = recorded(client, admin, beer)
+        path = f"/v1/runs/{run}/original"
+        whole = client.get(path, headers=beer)
+        assert whole.status_code == 200 and whole.content == b"original"
+        assert whole.headers["content-type"] == "audio/wav" and whole.headers["accept-ranges"] == "bytes"
+        assert whole.headers["x-content-sha256"] == hashlib.sha256(b"original").hexdigest()
+        for asked, status, body, shown in [("bytes=0-", 206, b"original", "bytes 0-7/8"),
+                                           ("bytes=2-4", 206, b"igi", "bytes 2-4/8"), ("bytes=-3", 206, b"nal", "bytes 5-7/8"),
+                                           ("bytes=6-99", 206, b"al", "bytes 6-7/8"), ("bytes=4-2", 200, b"original", None),
+                                           ("bytes=0-1,3-4", 200, b"original", None)]:
+            part = client.get(path, headers=beer | {"range": asked})
+            assert (part.status_code, part.content, part.headers.get("content-range")) == (status, body, shown)
+            assert part.headers["content-length"] == str(len(body))
+        for asked in ("bytes=8-", "bytes=-0"):
+            beyond = client.get(path, headers=beer | {"range": asked})
+            assert beyond.status_code == 416 and beyond.headers["content-range"] == "bytes */8"
+        other = bearer(identities.approve_device(admin, app="beer", targets=["work"]))
+        assert client.get(path, headers=other).status_code == 403
+        assert client.get(path + "?x=1", headers=beer).status_code == 400
+        [item] = client.get("/v1/deliveries?target=work", headers=beer).json()["deliveries"]
+        manifest = client.get(f"/v1/deliveries/{item['delivery_id']}/result", headers=beer).json()
+        assert manifest["archive"] == {"path": f"managed-v1/{plan['plan_id']}.wav"}
+        assert "/dav" not in str(manifest)
+        device = client.get("/v1/identity", headers=beer).json()["device_id"]
+        client.post(f"/admin/v1/devices/{device}/revoke", headers=bearer(admin))
+        assert client.get(path, headers=beer).status_code == 401
+
+
+def test_removed_original_falls_back_to_the_verified_archive_and_explains_failures(
+        dav, brew, voice, admin, beer, tmp_path):
+    voice.status = "succeeded"
+    with managed() as client:
+        plan, run, file_id = recorded(client, admin, beer)
+        path = f"/v1/runs/{run}/original"
+        local = tmp_path / "home.sqlite3.inbox" / file_id
+        local.write_bytes(b"replaced")
+        assert client.get(path, headers=beer).json()["code"] == "FILE_CHANGED"
+        local.unlink()
+        dav.requests.clear()
+        dav.corrupt = b"tampered"
+        assert client.get(path, headers=beer | {"range": "bytes=0-1"}).json()["code"] == "FILE_CHANGED"
+        dav.corrupt = b"original"
+        dav.requests.clear()
+        for asked, body in [("bytes=0-1", b"or"), ("bytes=5-", b"nal"), ("bytes=2-3", b"ig")]:
+            assert client.get(path, headers=beer | {"range": asked}).content == body
+        # 拖动不重新下载归档。
+        assert len(dav.requests) == 1
+    dav.files.clear()
+    with managed() as client:
+        missing = client.get(path, headers=beer)
+        assert missing.status_code == 404 and missing.json()["code"] == "ORIGINAL_MISSING"
+        dav.redirect = True
+        down = client.get(path, headers=beer)
+        assert down.status_code == 503 and down.json() == {"code": "ARCHIVE_UNAVAILABLE", "retryable": True}
