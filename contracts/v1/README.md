@@ -16,7 +16,7 @@ python3 -m unittest tests.test_managed_contract -v
 |---|---|
 | [nodes.json](nodes.json) | 两个节点各自的 `GET /v1/capabilities` 响应节选。home 只取本例会议模板需要且兼容、就绪的语音和摘要候选项。读图未就绪不阻断摘要。节点维护自己的完整样例，版本值不代表部署现状。 |
 | [catalog.json](catalog.json) | home 同路径返回当前应用目录。Beer 可执行会议纪要，命中同身份缓存返回 304。另一应用带相同 ETag 仍得空目录。暂停后 ETag 改变，旧动作失效。 |
-| [pairing.json](pairing.json) | 按 `scenarios` 引用的顺序重放 `exchanges`。核对码不能代替申请证明，普通应用不能批准，拒绝、到期、重复领取均不签发。撤销后拒绝续期和旧会话访问。 |
+| [pairing.json](pairing.json) | 按 `scenarios` 引用的顺序重放 `exchanges`。核对码不能代替申请证明，普通应用不能批准，拒绝、到期、重复领取均不签发。撤销后拒绝旧凭证访问。 |
 | [run.json](run.json) | 从计划、上传到提交、查询、下载和确认。每个对象是一对请求和响应。重放、冲突、受理未知和权限错误按下述分支单独验证。 |
 | [nas.json](nas.json) | 启用[录音归档](../../deploy/nas.md)后，两种操作的目录 `data_use`、计划 `disclosures` 以及 `POST /v1/files` 归档失败的 503 响应。字段节选由[归档测试](../../tests/test_nas.py)核对。 |
 | [operations.json](operations.json) | [视频转写](../../deploy/video.md)和[独立摘要](../../deploy/summary.md)的目录声明，由对应测试核对。 |

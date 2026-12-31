@@ -1,7 +1,6 @@
 """H02：请求正文和路径里的编号都不能代替服务端身份。"""
 
 import sys
-import time
 from dataclasses import replace
 
 import pytest
@@ -134,13 +133,13 @@ def test_admin_refuses_unrelated_databases(tmp_path, capsys, monkeypatch):
     assert other.stat().st_size == 0
 
 
-def test_expired_device_cannot_read_or_bind_even_with_a_cached_identity(client, settings, monkeypatch):
+def test_revoked_device_cannot_read_or_bind_even_with_a_cached_identity(client, settings):
     store = IdentityStore(settings.db_path)
     session = store.approve_device(store.local_admin(), app="beer", targets=["work"])
     device = store.authenticate(session)
     store.bind(device, "artifact", "file", target="work")
-    later = time.time() + 15 * 60
-    monkeypatch.setattr(time, "time", lambda: later)
+    with store.transaction() as db:
+        db.execute("UPDATE home_devices SET expires_at=0")
     assert client.get("https://testserver/v1/identity", headers=bearer(session)).status_code == 401
     assert not store.can_access(device, "artifact", "file", target="work")
     with pytest.raises(PermissionError):

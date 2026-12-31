@@ -1,7 +1,6 @@
-"""独立托管服务的配对与续期。只有管理路由能指定设备的应用与目标。"""
+"""独立托管服务的设备配对与撤销。只有管理路由能指定设备的应用与目标。"""
 
 import json
-import re
 import secrets
 import time
 import uuid
@@ -12,7 +11,7 @@ from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse
 from pydantic import AfterValidator, BaseModel, Field
 
-from .device_tokens import CREDENTIAL_PREFIX, issue_device_tokens
+from .device_tokens import NEVER, issue_token
 from .identity import CredentialGuard, IdentityStore, _digest, bearer, is_current_admin
 from .management import Identifier, management_page, read_form
 
@@ -74,11 +73,6 @@ def initialize(store):
             device_id TEXT PRIMARY KEY, device TEXT NOT NULL, refresh_digest BLOB UNIQUE,
             refresh_until REAL NOT NULL
         )""")
-        db.execute("""CREATE TABLE IF NOT EXISTS home_spent_refresh (
-            digest BLOB PRIMARY KEY, device_id TEXT NOT NULL, valid_until REAL NOT NULL, spent_at REAL NOT NULL
-        )""")
-        db.execute("CREATE INDEX IF NOT EXISTS spent_until ON home_spent_refresh(valid_until)")
-        db.execute("CREATE INDEX IF NOT EXISTS spent_device ON home_spent_refresh(device_id)")
         db.execute("""CREATE TABLE IF NOT EXISTS home_revocations (
             device_id TEXT PRIMARY KEY, revoked_at REAL NOT NULL, reason TEXT NOT NULL
         )""")
@@ -101,7 +95,7 @@ def _audit(db, actor, action, result, pairing_id, device_id=None):
 
 def apply(store, form, source, credentials):
     pairing_id = uuid.uuid4().hex
-    proof = CREDENTIAL_PREFIX + secrets.token_urlsafe(32)
+    proof = issue_token()
     with store.transaction() as db:
         now = time.time()
         db.execute("DELETE FROM home_pairings WHERE created_at <= ?", (now - 3600,))
@@ -170,77 +164,30 @@ def exchange(store, pairing_id, proof):
             return error(403, "FORBIDDEN")
         db.execute("UPDATE home_pairings SET state='claimed' WHERE pairing_id=?", (pairing_id,))
         device_id = uuid.uuid4().hex
-        tokens = issue_device_tokens(refreshable=True)
+        session = issue_token()
         db.execute("""INSERT INTO home_devices(device_id, app, targets, session_digest, expires_at)
                       VALUES (?, ?, ?, ?, ?)""",
-                   (device_id, row["app"], row["targets"], _digest(tokens["access_token"]), now + tokens["expires_in"]))
-        db.execute("""INSERT INTO home_installations(device_id, device, refresh_digest, refresh_until)
-                      VALUES (?, ?, ?, ?)""",
-                   (device_id, row["device"], _digest(tokens["refresh_token"]), now + tokens["refresh_expires_in"]))
+                   (device_id, row["app"], row["targets"], _digest(session), NEVER))
+        # 续期字段已停用，保留列供旧库沿用。
+        db.execute("INSERT INTO home_installations(device_id, device, refresh_until) VALUES (?, ?, ?)",
+                   (device_id, row["device"], NEVER))
         _audit(db, "applicant", "claim", "claimed", pairing_id, device_id)
-        return issued(store, device_id, row["app"], tokens)
+        return reply({"home_id": store.home_id, "device_id": device_id, "app": row["app"], "session": session})
 
 
-def issued(store, device_id, app, tokens):
-    return reply({"home_id": store.home_id, "device_id": device_id, "app": app,
-                  "session": tokens["access_token"], "refresh": tokens["refresh_token"],
-                  "expires_in_seconds": tokens["expires_in"],
-                  "refresh_expires_in_seconds": tokens["refresh_expires_in"]})
-
-
-def revoke(db, device_id, reason):
+def revoke(db, device_id):
     # 保留设备和归属行。撤销的时间和原因只记一次，已绑定的运行可按归属查回。
     inserted = db.execute("""INSERT INTO home_revocations(device_id, revoked_at, reason)
-                             VALUES (?, ?, ?) ON CONFLICT(device_id) DO NOTHING""",
-                          (device_id, time.time(), reason)).rowcount
+                             VALUES (?, ?, 'admin') ON CONFLICT(device_id) DO NOTHING""",
+                          (device_id, time.time())).rowcount
     if not inserted:
         return
     claim = db.execute("SELECT pairing_id FROM home_pairing_audit WHERE device_id=? AND action='claim'",
                        (device_id,)).fetchone()
-    actor, action = ("admin", "revoke") if reason == "admin" else ("system", reason)
-    _audit(db, actor, action, "revoked", claim[0] if claim else None, device_id)
+    _audit(db, "admin", "revoke", "revoked", claim[0] if claim else None, device_id)
     db.execute("UPDATE home_devices SET expires_at=0 WHERE device_id=?", (device_id,))
-    db.execute("DELETE FROM home_spent_refresh WHERE device_id=?", (device_id,))
+    # 清掉旧版留下的续期凭据，退回旧版后也不能恢复。
     db.execute("UPDATE home_installations SET refresh_digest=NULL WHERE device_id=?", (device_id,))
-
-
-def renew(store, token, key=None):
-    with store.transaction() as db:
-        now = time.time()
-        row = db.execute("""SELECT device_id, app, refresh_until FROM home_installations JOIN home_devices USING(device_id)
-                            WHERE refresh_digest=? AND refresh_until>?""", (_digest(token), now)).fetchone()
-        if not row:
-            spent = db.execute("SELECT device_id FROM home_spent_refresh WHERE digest=? AND valid_until>?",
-                               (_digest(token), now)).fetchone()
-            if spent and key:
-                # 续期编号随首次请求由设备保存，对得上且新凭据还没用过，就是丢响应后的重试。
-                tokens = issue_device_tokens(refreshable=True, previous=token, key=key)
-                pending = db.execute("""SELECT app FROM home_installations JOIN home_devices USING(device_id)
-                                        WHERE device_id=? AND refresh_digest=?""",
-                                     (spent["device_id"], _digest(tokens["refresh_token"]))).fetchone()
-                if pending:
-                    return activate(store, db, spent["device_id"], pending["app"], tokens, now)
-            if spent:
-                revoke(db, spent["device_id"], "refresh_replay")
-            return error(401, "UNAUTHORIZED")
-        device_id = row["device_id"]
-        db.execute("DELETE FROM home_spent_refresh WHERE valid_until<=?", (now,))
-        counts = db.execute("""SELECT COUNT(*), COUNT(*) FILTER (WHERE spent_at>?)
-                               FROM home_spent_refresh WHERE device_id=?""", (now - 60, device_id)).fetchone()
-        if counts[0] >= 8192 or counts[1] >= 5:
-            return error(429, "RATE_LIMITED", 60)
-        db.execute("""INSERT INTO home_spent_refresh(digest, device_id, valid_until, spent_at)
-                      VALUES (?, ?, ?, ?)""", (_digest(token), device_id, row["refresh_until"], now))
-        tokens = issue_device_tokens(refreshable=True, previous=token, key=key)
-        return activate(store, db, device_id, row["app"], tokens, now)
-
-
-def activate(store, db, device_id, app, tokens, now):
-    db.execute("UPDATE home_devices SET session_digest=?, expires_at=? WHERE device_id=?",
-               (_digest(tokens["access_token"]), now + tokens["expires_in"], device_id))
-    db.execute("UPDATE home_installations SET refresh_digest=?, refresh_until=? WHERE device_id=?",
-               (_digest(tokens["refresh_token"]), now + tokens["refresh_expires_in"], device_id))
-    return issued(store, device_id, app, tokens)
 
 
 def mount_pairings(root: FastAPI, admin: FastAPI, store: IdentityStore):
@@ -270,7 +217,7 @@ def mount_pairings(root: FastAPI, admin: FastAPI, store: IdentityStore):
                                  ORDER BY created_at DESC""", (time.time() - PAIRING_SECONDS,))
             devices = db.execute("""SELECT device_id, app, device, targets, revoked_at, reason,
                 CASE WHEN revoked_at IS NOT NULL THEN 'revoked'
-                     WHEN COALESCE(refresh_until, expires_at) <= ? THEN 'expired'
+                     WHEN expires_at <= ? THEN 'expired'
                      ELSE 'active' END AS state
                 FROM home_devices LEFT JOIN home_installations USING(device_id)
                 LEFT JOIN home_revocations USING(device_id)""", (time.time(),))
@@ -300,15 +247,6 @@ def mount_pairings(root: FastAPI, admin: FastAPI, store: IdentityStore):
             return error(403, "FORBIDDEN")
         return exchange(store, pairing_id, bearer(request))
 
-    @root.post("/v1/sessions/refresh")
-    def refresh(request: Request):
-        if request.scope["scheme"] != "https":
-            return error(403, "FORBIDDEN")
-        keys = request.headers.getlist("idempotency-key")
-        if keys and (len(keys) > 1 or not re.fullmatch(r"[A-Za-z0-9_-]{43}", keys[0])):
-            return error(400, "INVALID_REQUEST")
-        return renew(store, bearer(request), *keys)
-
     @admin.post("/v1/devices/{device_id}/revoke")
     def revoke_device(request: Request, device_id: str):
         with store.transaction() as db:
@@ -316,7 +254,7 @@ def mount_pairings(root: FastAPI, admin: FastAPI, store: IdentityStore):
                 return error(401, "UNAUTHORIZED")
             if not db.execute("SELECT 1 FROM home_devices WHERE device_id=?", (device_id,)).fetchone():
                 return error(404, "NOT_FOUND")
-            revoke(db, device_id, "admin")
+            revoke(db, device_id)
             return {"state": "revoked"}
 
     @root.get("/manage/pairings")

@@ -315,8 +315,6 @@ def test_expiry_without_polling_does_not_delete_only_copy(voice, admin, monkeypa
     with managed() as client:
         [record] = client.get("/admin/v1/runs", headers=bearer(admin)).json()["runs"]
         assert record["deliveries"][0]["status"] == "expired"
-        token = client.post("/v1/sessions/refresh", headers=bearer(pair["refresh"])).json()
-        owner = bearer(token["session"])
         assert listed(client, owner)[0]["status"] == "expired"
         assert ack(client, owner, manifest).status_code == 410
         assert result(client, owner, run).status_code == 410

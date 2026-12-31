@@ -30,7 +30,7 @@
 
 主机管理员先在 `/manage/pairings` 核对已配对的安装和应用，再通过管理列表 `GET /admin/v1/pairings` 确认其 `device_id`。在受保护的托管进程环境中设置 `HOME_HISTORY_DEVICE_ID` 为该编号并重启。仅支持一台安装，授权范围为原 `recordings` 表中的全部历史记录。留空或移除后重启即关闭。撤销该设备后原会话立即失效，重新配对会生成新编号，需要重新指定。旧短文表、请求号和清理记录保留在库中，不能经历史接口发起或恢复业务。
 
-以下请求均使用 HTTPS 和已指定设备的 `Authorization: Bearer <session>`。不使用管理员、续期或旧密钥。设备、应用和目标无需随请求传入。响应禁止缓存。合成示例见[历史契约](../contracts/v1/history.json)。
+以下请求均使用 HTTPS 和已指定设备的 `Authorization: Bearer <session>`。不使用管理员凭据或旧密钥。设备、应用和目标无需随请求传入。响应禁止缓存。合成示例见[历史契约](../contracts/v1/history.json)。
 
 | GET 路径 | 返回 |
 |---|---|

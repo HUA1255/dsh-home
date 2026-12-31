@@ -620,16 +620,19 @@ def test_persistent_unavailability_stops_after_four_rechecks(voice, admin, beer,
         assert voice.calls.count("/v1/files") == voice.calls.count("/v1/jobs") == 1
 
 
-@pytest.mark.parametrize("elapsed", [95, 901])
-def test_retry_rechecks_live_node_but_requires_current_device_session(voice, admin, beer, monkeypatch, elapsed):
+@pytest.mark.parametrize("revoked", [False, True])
+def test_retry_rechecks_live_node_but_requires_current_device_session(voice, admin, beer, identities, monkeypatch, revoked):
     voice.status = "failed"
     with managed() as client:
         run = submit(client, beer, prepare(client, admin, beer)).json()
         until(client, beer, run, lambda r: r["status"] == "failed")
-        later = time.time() + elapsed
+        later = time.time() + 95
         monkeypatch.setattr(time, "time", lambda: later)
+        if revoked:
+            with identities.transaction() as db:
+                db.execute("UPDATE home_devices SET expires_at=0")
         retry = client.post(run["status_url"] + "/retry", headers=beer, json={"attempt": 1})
-        if elapsed == 901:
+        if revoked:
             assert retry.status_code == 401
             assert "/v1/jobs/job-42/retry" not in voice.calls
         else:

@@ -128,9 +128,9 @@ function render(data) {
     if (d.state === 'revoked') {
       node(card, 'p', d.reason === 'refresh_replay' ? '检测到重复续期，已撤销。' : '管理员已撤销。');
     } else {
-      node(card, 'p', d.state === 'expired' ? '已过期' : '已授权');
+      node(card, 'p', d.state === 'expired' ? '已过期，需重新配对' : '已授权，撤销前一直有效');
       action(card, '撤销设备', () => {
-        if (confirm('撤销后会话与续期立即失效。已下载副本无法收回。确认撤销？')) {
+        if (confirm('撤销后立即失效。已下载副本无法收回。确认撤销？')) {
           update('/admin/v1/devices/' + encodeURIComponent(d.device_id) + '/revoke');
         }
       }, true);
