@@ -178,7 +178,7 @@ def illustrate(writer, *contents):
     essay = writer["essay"]
     essay["files"] = [dict(id=f"f{n}", filename=f"{n:02d}.png", content_type="image/png", size_bytes=len(content or b"x"),
                            sha256=hashlib.sha256(content or b"x").hexdigest()) for n, content in enumerate(contents, 1)]
-    essay["images"] = [dict(file_id=f"f{n}", caption=f"图注{n}", reference=2 if n == 1 else None)
+    essay["images"] = [dict(file_id=f"f{n}", caption=f"图注{n}", reference=2)
                        for n in range(1, len(contents) + 1)]
     essay["markdown"] = "\n\n".join(["![](image:1)", "正文[1]"] + [
         f"![](image:{n})" for n in range(2, len(contents) + 1)] + ["结尾[2]"])
@@ -202,12 +202,12 @@ def test_images_are_delivered_in_place_with_captions(writer, admin, beer):
         files = delivered(client, beer, start(client, admin, beer))
     assert files["essay.md"][1].decode() == (
         "![](image-0001.png)\n\n*野花 9 b 第二行 · 来源：资料站*\n\n正文[1]\n\n"
-        "![](image-0002.png)\n\n*图注2 · AI 绘制*\n\n结尾[2]")
+        "![](image-0002.png)\n\n*图注2 · 来源：资料站*\n\n结尾[2]")
     assert files["image-0001.png"] == files["image-0002.png"] == ("image/png", image)
     assert set(json.loads(files["references.json"][1])) == {"title", "references"}
 
 
-@pytest.mark.parametrize("broken", ["missing", "digest", "not_image", "too_large", "reference", "media", "shape"])
+@pytest.mark.parametrize("broken", ["missing", "digest", "not_image", "too_large", "reference", "unsourced", "media", "shape"])
 def test_broken_image_is_dropped_and_article_still_delivered(writer, admin, beer, broken):
     illustrate(writer, picture(), picture("JPEG"))
     writer["essay"]["files"][1]["content_type"] = "image/jpeg"
@@ -223,13 +223,15 @@ def test_broken_image_is_dropped_and_article_still_delivered(writer, admin, beer
         first["size_bytes"] = 8 * 1024**2 + 1
     elif broken == "reference":
         record["reference"] = 3
+    elif broken == "unsourced":
+        record["reference"] = None
     elif broken == "media":
         first["content_type"] = "image/svg+xml"
     else:
         writer["essay"]["images"][0] = "f1"
     with managed() as client:
         files = delivered(client, beer, start(client, admin, beer))
-    assert files["essay.md"][1].decode() == "正文[1]\n\n![](image-0001.jpg)\n\n*图注2 · AI 绘制*\n\n结尾[2]"
+    assert files["essay.md"][1].decode() == "正文[1]\n\n![](image-0001.jpg)\n\n*图注2 · 来源：资料站*\n\n结尾[2]"
     assert set(files) == {"essay.md", "references.json", "image-0001.jpg"}
 
 
