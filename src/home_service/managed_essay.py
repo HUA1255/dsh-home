@@ -230,7 +230,7 @@ def image_list(result):
         try:
             file, number = known[item["file_id"]], item["reference"]
             file_id, media, size = article.checked_id(file["id"]), file["content_type"], file["size_bytes"]
-            origin = "AI 绘制" if number is None else "来源：" + caption(sites[number])
+            origin = "来源：" + caption(sites[number])
             if media in article.TYPES and type(size) is int and 0 < size <= MAX_IMAGE_BYTES:
                 images[n] = dict(id=file_id, media=media, size=size, sha256=file["sha256"],
                                  caption=" · ".join(filter(None, [caption(item["caption"]), origin])))
