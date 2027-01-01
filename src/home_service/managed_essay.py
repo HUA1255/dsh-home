@@ -1,6 +1,7 @@
 """研究短文。在托管入口按设备授权提交。"""
 
 import asyncio
+import hashlib
 import json
 import logging
 import re
@@ -18,6 +19,8 @@ VERSION = 1
 PRIMARY = "essay.md"
 MAX_REFERENCE_BYTES = 256 * 1024
 CAPABILITIES = ("research.essay",)
+MAX_IMAGES = 4
+MAX_IMAGE_BYTES = 8 * 1024 * 1024
 
 
 PROMPT_MAX = 200          # Brew EssayJobRequest.prompt 的 maxLength
@@ -146,7 +149,7 @@ def dispatch(inbox, row):
         return headers
 
 
-def record(inbox, row, state, *, files=None, **fields):
+def record(inbox, row, state, *, files=None, media=None, **fields):
     with inbox.store.transaction() as db:
         task = current(db, row)
         if task["reason"] == "remote_cancel_unavailable" and fields.get("job_id"):
@@ -156,7 +159,8 @@ def record(inbox, row, state, *, files=None, **fields):
             return
         if files:
             inbox.files.ensure_capacity(db, sum(map(len, files.values())))
-            inbox.deliveries.publish(db, row, files, {PRIMARY: "text/markdown", "references.json": "application/json"},
+            inbox.deliveries.publish(db, row, files,
+                                     {PRIMARY: "text/markdown", "references.json": "application/json", **(media or {})},
                                      {"kind": "essay.prompt"}, [])
         update(db, row, state, **fields)
 
@@ -214,6 +218,70 @@ def outputs(response, job_id, excluded):
     return {PRIMARY: text.encode(), "references.json": metadata}
 
 
+def image_list(result):
+    """正文里的配图，键为标记编号。图片是附加内容，信息不对的只去掉这一张。"""
+    items, files = result.get("images"), result.get("files")
+    if not isinstance(items, list) or not isinstance(files, list):
+        return {}
+    known = {f["id"]: f for f in files if isinstance(f, dict) and isinstance(f.get("id"), str)}
+    sites = {ref["n"]: ref["site"] for ref in result["references"]}
+    images = {}
+    for n, item in enumerate(items[:MAX_IMAGES], 1):
+        try:
+            file, number = known[item["file_id"]], item["reference"]
+            file_id, media, size = article.checked_id(file["id"]), file["content_type"], file["size_bytes"]
+            origin = "AI 绘制" if number is None else "来源：" + caption(sites[number])
+            if media in article.TYPES and type(size) is int and 0 < size <= MAX_IMAGE_BYTES:
+                images[n] = dict(id=file_id, media=media, size=size, sha256=file["sha256"],
+                                 caption=" · ".join(filter(None, [caption(item["caption"]), origin])))
+        except (KeyError, TypeError, ValueError, registry.Unverified):
+            continue
+    return images
+
+
+def caption(text):
+    """图注来自模型和网页，不能带出引用编号、链接、HTML 或强调标记。"""
+    return " ".join(re.sub(r"[\[\]<>*`\\\x00-\x1f\x7f]", " ", text).split())
+
+
+async def download(client, job_id, image, failures):
+    """取回一张图。临时故障或传坏时整体重试一次，仍不行就放弃这一张。"""
+    try:
+        async with client.stream("GET", f"/v1/jobs/{job_id}/files/{image['id']}/content") as response:
+            if response.status_code == 404:
+                return b""
+            registry.check_read(response)
+            data = bytearray()
+            if response.status_code == 200:
+                async for block in response.aiter_bytes():
+                    data.extend(block)
+                    if len(data) > image["size"]:
+                        break
+        if hashlib.sha256(data).hexdigest() != image["sha256"]:
+            raise registry.TemporaryRead
+    except (httpx.TransportError, registry.TemporaryRead):
+        if failures < 1:
+            raise
+        return b""
+    return await run_in_threadpool(article.portable, image, bytes(data))
+
+
+def illustrated(text, images):
+    """把标记换成交付文件名，图注写在图下。没取到、重复和来路不明的标记去掉。"""
+    files, media = {}, {}
+
+    def place(match):
+        image = images.pop(int(match[1]), None) if match[1] else None
+        if not image:
+            return ""
+        role = f"image-{len(files) + 1:04d}.{article.TYPES[image['media']]}"
+        files[role], media[role] = image["content"], image["media"]
+        return f"\n\n![]({role})\n\n*{image['caption']}*\n\n"
+
+    text = re.sub(r"!\[[^\]\n]*\]\((?:image:([0-9]{1,2})|[^)\n]*)\)", place, text)
+    return re.sub(r"\n{3,}", "\n\n", text).strip(), files, media
+
+
 async def read_job(inbox, row, client, slot, path):
     await inbox.catalog.verify_brew(client, slot, writing=False)
     with inbox.store.transaction(write=False) as db:
@@ -264,7 +332,15 @@ async def process(inbox, row):
             await run_in_threadpool(record, inbox, row, "cancelled")
         elif job["status"] == "succeeded":
             result = await read_job(inbox, row, client, slot, f"/v1/jobs/{job_id}/result")
-            await run_in_threadpool(record, inbox, row, "succeeded", files=outputs(result, job_id, titles))
+            files = outputs(result, job_id, titles)
+            images = image_list(result.json()["result"])
+            for n in list(images):
+                images[n]["content"] = await download(client, job_id, images[n], row["failures"])
+                if not images[n]["content"]:
+                    del images[n]
+            text, pictures, media = illustrated(files[PRIMARY].decode(), images)
+            files = {**files, PRIMARY: text.encode(), **pictures}
+            await run_in_threadpool(record, inbox, row, "succeeded", files=files, media=media)
         else:
             await run_in_threadpool(record, inbox, row, "running", delay=3)
 

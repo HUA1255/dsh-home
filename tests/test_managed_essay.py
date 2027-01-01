@@ -1,10 +1,13 @@
 """研究短文只用独立托管入口、临时数据库和合成节点。"""
 
 import asyncio
+import hashlib
+import io
 import json
 
 import httpx
 import pytest
+from PIL import Image
 
 from .conftest import bearer, business, revoke, stopped
 from .test_catalog import CATALOG, admin, beer, change, identities, managed
@@ -107,6 +110,13 @@ def writer(node, monkeypatch):
         else:
             assert MODEL not in request.headers and SEARCH not in request.headers
             node["reads"].append(path)
+            if "/files/" in path:
+                if node.get("image_outage"):
+                    node["image_outage"] -= 1
+                    return httpx.Response(503)
+                content = node["files"].get(path.split("/")[5])
+                return httpx.Response(200, content=content) if content is not None else httpx.Response(
+                    404, json={"error_code": "FILE_NOT_FOUND"})
             if path == "/v1/jobs/essay1":
                 if node.get("switch"):
                     node["manifest"]["instance_id"] = "other"
@@ -154,6 +164,82 @@ def test_replay_publishes_original_citations_once(writer, admin, beer):
         assert contents["essay.md"] == "正文[1][2][1]"
         assert json.loads(contents["references.json"]) == {"title": "新标题", "references": writer["essay"]["references"]}
     assert writer["writes"] == [("/v1/jobs", {"kind": "essay", "prompt": "野花", "avoid_titles": ["旧标题"]})]
+
+
+def picture(format="PNG"):
+    output = io.BytesIO()
+    Image.new("RGB", (4, 3), "red").save(output, format)
+    return output.getvalue()
+
+
+def illustrate(writer, *contents):
+    """配好图片的短文。内容为 None 时节点上没有这个文件。"""
+    writer["files"] = {f"f{n}": content for n, content in enumerate(contents, 1)}
+    essay = writer["essay"]
+    essay["files"] = [dict(id=f"f{n}", filename=f"{n:02d}.png", content_type="image/png", size_bytes=len(content or b"x"),
+                           sha256=hashlib.sha256(content or b"x").hexdigest()) for n, content in enumerate(contents, 1)]
+    essay["images"] = [dict(file_id=f"f{n}", caption=f"图注{n}", reference=2 if n == 1 else None)
+                       for n in range(1, len(contents) + 1)]
+    essay["markdown"] = "\n\n".join(["![](image:1)", "正文[1]"] + [
+        f"![](image:{n})" for n in range(2, len(contents) + 1)] + ["结尾[2]"])
+
+
+def delivered(client, beer, run):
+    state = until(client, beer, run, lambda x: x["status"] in ("failed", "waiting", "succeeded"))
+    assert state["status"] == "succeeded", state
+    result = client.get(run["status_url"] + "/result", headers=beer).json()
+    assert result["source"] == {"kind": "essay.prompt"} and result["missing"] == []
+    return {a["role"]: (a["media_type"], client.get("/v1/artifacts/" + a["id"] + "/content", headers=beer).content)
+            for a in result["artifacts"]}
+
+
+def test_images_are_delivered_in_place_with_captions(writer, admin, beer):
+    image = picture()
+    illustrate(writer, image, image)
+    writer["essay"]["images"][0]["caption"] = "野花[9]*<b>\n第二行"
+    writer["image_outage"] = 1
+    with managed() as client:
+        files = delivered(client, beer, start(client, admin, beer))
+    assert files["essay.md"][1].decode() == (
+        "![](image-0001.png)\n\n*野花 9 b 第二行 · 来源：资料站*\n\n正文[1]\n\n"
+        "![](image-0002.png)\n\n*图注2 · AI 绘制*\n\n结尾[2]")
+    assert files["image-0001.png"] == files["image-0002.png"] == ("image/png", image)
+    assert set(json.loads(files["references.json"][1])) == {"title", "references"}
+
+
+@pytest.mark.parametrize("broken", ["missing", "digest", "not_image", "too_large", "reference", "media", "shape"])
+def test_broken_image_is_dropped_and_article_still_delivered(writer, admin, beer, broken):
+    illustrate(writer, picture(), picture("JPEG"))
+    writer["essay"]["files"][1]["content_type"] = "image/jpeg"
+    first, record = writer["essay"]["files"][0], writer["essay"]["images"][0]
+    if broken == "missing":
+        del writer["files"]["f1"]
+    elif broken == "digest":
+        first["sha256"] = "0" * 64
+    elif broken == "not_image":
+        writer["files"]["f1"] = b"<html>"
+        first.update(size_bytes=6, sha256=hashlib.sha256(b"<html>").hexdigest())
+    elif broken == "too_large":
+        first["size_bytes"] = 8 * 1024**2 + 1
+    elif broken == "reference":
+        record["reference"] = 3
+    elif broken == "media":
+        first["content_type"] = "image/svg+xml"
+    else:
+        writer["essay"]["images"][0] = "f1"
+    with managed() as client:
+        files = delivered(client, beer, start(client, admin, beer))
+    assert files["essay.md"][1].decode() == "正文[1]\n\n![](image-0001.jpg)\n\n*图注2 · AI 绘制*\n\n结尾[2]"
+    assert set(files) == {"essay.md", "references.json", "image-0001.jpg"}
+
+
+def test_unmatched_repeated_and_foreign_markers_are_removed(writer, admin, beer):
+    illustrate(writer, picture())
+    writer["essay"]["markdown"] = ("正文[1]\n\n![](image:1)\n\n![](image:1)\n\n![](image:7)\n\n"
+                                   "![](image-0009.png)\n\n结尾[2]")
+    with managed() as client:
+        files = delivered(client, beer, start(client, admin, beer))
+    assert files["essay.md"][1].decode() == "正文[1]\n\n![](image-0001.png)\n\n*图注1 · 来源：资料站*\n\n结尾[2]"
 
 
 @pytest.mark.parametrize("failure,reason", [("timeout", "submission_unknown"), ("reject", "destination_changed"),
