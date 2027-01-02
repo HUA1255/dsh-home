@@ -648,3 +648,11 @@ def test_upload_lookup_survives_node_pause_until_device_revoked(voice, admin, be
         assert client.get(url, headers=beer).status_code == 403
         assert client.post(f"/admin/v1/devices/{device}/revoke", headers=bearer(admin)).status_code == 200
         assert client.get(url, headers=beer).status_code == 401
+
+
+def test_recording_reports_node_progress(voice, admin, beer):
+    voice.job_fields = {"stage": "transcribe", "progress": .7}
+    with managed() as client:
+        run = submit(client, beer, prepare(client, admin, beer)).json()
+        status = until(client, beer, run, lambda r: r.get("progress"))
+        assert (status["stage"], status["progress"]) == ("transcribe", .7) and "title" not in status

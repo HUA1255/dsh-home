@@ -3,7 +3,6 @@
 import asyncio
 import json
 import logging
-import re
 import sqlite3
 import time
 import uuid
@@ -12,7 +11,7 @@ from urllib.parse import urlsplit
 import httpx
 from fastapi.concurrency import run_in_threadpool
 
-from . import article, node_access, voice_node
+from . import article, node_access, node_progress, voice_node
 from .inbox_files import Rejected
 from .registry import Unverified, check_read
 from .voice_node import body, checked_id
@@ -104,17 +103,20 @@ def skipped(step, reason):
 
 def progress(db, row):
     current = article.progress(db, row)
+    title = {"title": current.pop("title")} if "title" in current else {}
     if not (v := video(db, row)):
         result = dict(current, branches={})
         if current["step"] != "resolve":
             result["branches"] = {"article": current, "video": skipped("transcription", "no_video")}
         if current["status"] == "succeeded":
             result["step"] = "complete"
-        return result
+        return result | title
     status = {"pending": "queued", "dispatching": "running", "publishing": "running"}.get(v["state"], v["state"])
     speech = dict(status=status, step=v["step"], attempt=v["attempt"], retryable=bool(v["retryable"]))
     if v["reason"]:
         speech["reason"] = v["reason"]
+    shown = node_progress.view(db, row["run_id"], v["attempt"], status, "video")
+    speech.update({key: shown[key] for key in ("stage", "progress") if key in shown})
     graphic = current if current["step"] != "resolve" else skipped("collect", "no_article")
     branches = dict(article=graphic, video=speech)
     # 先让独立分支跑完，再开放重试。避免以另一路过时的尝试号重试。
@@ -130,7 +132,7 @@ def progress(db, row):
         result["poll_after_seconds"] = 3
     if status == "succeeded":
         result["step"] = "complete"
-    return result
+    return result | title
 
 
 def control(db, inbox, row, retry):
@@ -163,10 +165,6 @@ def control(db, inbox, row, retry):
                     None if v["reason"] in article.FRESH else v["job_id"])
 
 
-# 上游偶尔在标题、作者或正文里带出临时媒体地址，去掉再入库。
-MEDIA_URL = re.compile(rb"""https?://(?:video[.]twimg[.]com|[a-z0-9._-]+[.]xhscdn[.]com)/[^\s"'<>()\[\]\\]*""", re.I)
-
-
 def join(db, inbox, row):
     row = db.execute(article.CURRENT + " WHERE run_id=?", (row["run_id"],)).fetchone()
     if row["state"] != "succeeded":
@@ -197,9 +195,9 @@ def join(db, inbox, row):
             files["subtitles.srt"], media["subtitles.srt"] = v["subtitles"], "application/x-subrip"
         else:
             missing.append("subtitles.srt")
-    source = {key: MEDIA_URL.sub(b"", value.encode()).decode() if key in ("title", "author") else value
+    source = {key: article.MEDIA_URL.sub(b"", value.encode()).decode() if key in ("title", "author") else value
               for key, value in source.items()}
-    files = {role: data if media[role].startswith("image/") else MEDIA_URL.sub(b"", data)
+    files = {role: data if media[role].startswith("image/") else article.MEDIA_URL.sub(b"", data)
              for role, data in files.items()}
     files[PRIMARY] = json.dumps(source, ensure_ascii=False).encode()
     media[PRIMARY] = "application/json"
@@ -393,6 +391,7 @@ async def process(inbox, row):
         await verify_read(inbox, row, client, slot)
         job = job_view(row, check_read(await client.get(path)))
         if job["status"] in ("queued", "running"):
+            await run_in_threadpool(node_progress.note, inbox, row, job, "video")
             return await run_in_threadpool(record, inbox, row, "running", delay=2)
         if (job["status"] == "failed" and job["retryable"]
                 and job.get("error_code") in ("DOWNLOAD_NETWORK_ERROR", "DOWNLOAD_TIMEOUT")):

@@ -19,7 +19,7 @@ from fastapi.routing import APIRoute
 from pydantic import BaseModel, Field, StrictBool, RootModel, model_validator
 from starlette.requests import ClientDisconnect
 
-from . import nas, notify, operations, recovery, registry, summary, template_admin, transcription
+from . import nas, node_progress, notify, operations, recovery, registry, summary, template_admin, transcription
 from .catalog import _version
 from .identity import CredentialGuard, current_device
 from .inbox_files import InboxFiles, Rejected
@@ -210,6 +210,7 @@ class Inbox:
 
             transcription.migrate(db)
             operations.migrate(db)
+            node_progress.migrate(db)
             recovery.migrate(db)
             existing = {column["name"] for column in db.execute("PRAGMA table_info(home_inbox_plans)")}
             for column, definition in (("operation", "TEXT NOT NULL DEFAULT 'inbox.store'"),

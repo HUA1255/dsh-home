@@ -18,7 +18,7 @@ from fastapi.concurrency import run_in_threadpool
 from PIL import Image, ImageOps
 from pillow_heif import register_heif_opener
 
-from . import links, node_access
+from . import links, node_access, node_progress
 from .inbox_files import Rejected
 from .registry import DestinationChanged, NodeUnready, TemporaryRead, Unverified, check_read
 from .voice_node import body, checked_id
@@ -109,6 +109,18 @@ CURRENT = """SELECT * FROM home_article_steps JOIN home_article_runs USING(run_i
 ACTIVE = CURRENT + " WHERE state IN ('pending','running','dispatching','publishing')"
 
 
+# 上游偶尔在标题、作者或正文里带出临时媒体地址，去掉再入库或返回。
+MEDIA_URL = re.compile(rb"""https?://(?:video[.]twimg[.]com|[a-z0-9._-]+[.]xhscdn[.]com)/[^\s"'<>()\[\]\\]*""", re.I)
+
+
+def shown_title(row):
+    """采集到的标题优先，还没采集时用解析结果。"""
+    for saved, pick in ((row["collection"], lambda c: c["source"]["title"]), (row["resolved"], lambda r: r.get("title"))):
+        if saved and isinstance(title := pick(json.loads(saved)), str):
+            if text := node_progress.line(MEDIA_URL.sub(b"", title.encode()).decode()):
+                return text
+
+
 def progress(db, row):
     step = db.execute(CURRENT + " WHERE run_id=?", (row["run_id"],)).fetchone()
     status = {"pending": "queued", "dispatching": "running", "publishing": "running"}.get(step["state"], step["state"])
@@ -119,7 +131,9 @@ def progress(db, row):
         result["reason"] = step["reason"]
     if status in ("queued", "running"):
         result["poll_after_seconds"] = 3
-    return result
+    if title := shown_title(step):
+        result["title"] = title
+    return result | node_progress.view(db, row["run_id"], step["attempt"], status, "article")
 
 
 def control(db, inbox, row, retry):
@@ -586,6 +600,7 @@ async def process(inbox, row):
             return await run_in_threadpool(expired, inbox, row)
         job = job_view(response, row)
         if job["status"] in ("queued", "running"):
+            await run_in_threadpool(node_progress.note, inbox, row, job, "article")
             return await run_in_threadpool(record, inbox, row, "running", delay=2)
         if job["status"] == "failed" and row["step"] == "read_images":
             if job.get("error_code") == "DESTINATION_MISMATCH":
