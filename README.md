@@ -82,6 +82,7 @@ uv sync --locked
 | `GET /v1/identity` | 核对当前设备的身份 |
 | `GET /v1/capabilities` | 当前设备可用的功能、上限和内容去向 |
 | `/v1/runs` | 试算、提交、查询、重试和取消任务 |
+| `/v1/daily-essay` | 打开、关闭和查看每日短文。打开后每天当地时间 4 点自动写一篇 |
 | `GET /v1/history` | 查看迁移前的录音、视频和图文记录 |
 
 请求和响应的完整样例见[接口样例](contracts/v1/README.md)，准确行为以 `src/home_service/` 和测试为准。各功能上线时的说明放在[归档](docs/archive/README.md)里，不再更新。

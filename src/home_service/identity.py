@@ -308,6 +308,7 @@ def _mount_identity_routes(root: FastAPI, identities: IdentityStore) -> None:
                 "app": principal.app, "targets": principal.targets}
 
     from .catalog import mount_catalog
+    from .daily_essay import mount_daily_essays
     from .delivery import mount_delivery
     from .history import mount_history
     from .inbox import mount_inbox
@@ -315,6 +316,7 @@ def _mount_identity_routes(root: FastAPI, identities: IdentityStore) -> None:
     path = Path(os.environ["HOME_DB_PATH"])
     inbox = mount_inbox(admin, device, identities, path)
     mount_history(device, inbox)
+    mount_daily_essays(device, inbox)
     mount_delivery(root, admin, device, inbox)
     root.state.inbox = inbox
     mount_catalog(root, admin, device, path, identities.home_id, inbox)
