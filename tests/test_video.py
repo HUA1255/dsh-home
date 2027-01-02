@@ -309,3 +309,63 @@ def test_old_deadline_is_lifted_on_upgrade(site, admin, beer, tmp_path):
         assert item["status"] == "pending"
         manifest = client.get("/v1/deliveries/" + item["delivery_id"] + "/result", headers=beer).json()
         assert manifest["expires_at"] == "9999-12-31T23:59:59Z"
+
+
+def polled(client, beer, run, **expected):
+    return until(client, beer, run, lambda r: all(r.get(key) == value for key, value in expected.items()))
+
+
+def test_title_stage_and_progress_follow_the_node_and_never_go_back(site, admin, beer, monkeypatch):
+    from home_service import managed_job
+
+    site.source.update(title=None, part_title=None)
+    with managed() as client:
+        run = start(client, admin, beer)
+        assert not {"title", "stage", "progress"} & run.keys()
+        # 轮询间隔固定为 3 秒，测试里直接把下次检查提前。
+        update = managed_job.update
+        monkeypatch.setattr(managed_job, "update", lambda *a, **k: update(*a, **k | {"delay": 0}))
+        site.job_fields = {"stage": "intake", "progress": .15}
+        first = polled(client, beer, run, stage="intake", progress=.15)
+        assert "title" not in first and first["status"] == "running"
+        site.source.update(title=" 合成\n标题 ", part_title="第二集")
+        # 下载完重新排队，节点进度归零。
+        site.job_fields = {"stage": "queued", "progress": 0.0}
+        queued = polled(client, beer, run, stage="queued")
+        assert (queued["progress"], queued["title"], queued["part"], queued["part_title"]) == (.15, "合成 标题", 2, "第二集")
+        site.job_fields = {"stage": "transcribe", "progress": .62}
+        polled(client, beer, run, stage="transcribe", progress=.62)
+        site.status = "succeeded"
+        done = polled(client, beer, run, status="succeeded")
+        assert done["title"] == "合成 标题" and not {"stage", "progress"} & done.keys()
+
+
+@pytest.mark.parametrize("fields", [
+    {"stage": "C:\\private", "progress": "62"}, {"stage": None, "progress": True}, {"stage": 3, "progress": 1.5},
+    {"progress": -1}, {"source_extra": 1}])
+def test_unusable_progress_is_ignored_without_failing_the_run(site, admin, beer, fields):
+    site.source.update(title=7, part="2", part_title=[])
+    site.job_fields = fields
+    with managed() as client:
+        run = start(client, admin, beer)
+        running = polled(client, beer, run, status="running")
+        time.sleep(.6)
+        running = client.get(run["status_url"], headers=beer).json()
+        assert running["status"] == "running"
+        assert not {"title", "part", "part_title", "stage", "progress"} & running.keys()
+
+
+def test_retry_starts_progress_over(site, admin, beer):
+    site.job_fields = {"stage": "transcribe", "progress": .8}
+    with managed() as client:
+        run = start(client, admin, beer)
+        polled(client, beer, run, progress=.8)
+        site.status, site.job_fields = "failed", {"stage": "failed", "progress": 1.0}
+        failed = polled(client, beer, run, status="failed")
+        assert failed["title"] == "合成 标题" and not {"stage", "progress"} & failed.keys()
+        site.status, site.job_fields = "running", {"stage": "intake", "progress": .1}
+        site.block = "/v1/jobs/job-42"
+        retried = client.post(run["status_url"] + "/retry", headers=beer, json={"attempt": 1}).json()
+        assert "progress" not in retried and retried["title"] == "合成 标题"
+        site.block = None
+        assert polled(client, beer, run, attempt=2, stage="intake")["progress"] == .1

@@ -73,6 +73,7 @@ async def create(client, file_ref):
 class JobState:
     status: Literal["running", "failed", "cancelled", "succeeded"]
     retryable: bool
+    job: dict
 
 
 async def read_job(client, row, *, retry=False) -> JobState:
@@ -87,7 +88,7 @@ async def read_job(client, row, *, retry=False) -> JobState:
         status = "running"
     if status not in ("running", "failed", "cancelled", "succeeded") or type(job["retryable"]) is not bool:
         raise Unverified
-    return JobState(status, status == "failed" and job["retryable"])
+    return JobState(status, status == "failed" and job["retryable"], job)
 
 
 def check_transcript(result):

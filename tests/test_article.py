@@ -721,3 +721,13 @@ def test_storage_pause_after_explicit_vision_rejection_never_resubmits(node, adm
         manifest, files = finish(client, beer, run)
         assert "ocr.txt" in manifest["missing"] and files["image-0002.png"] == PNG
         assert len(node.vision_headers) == 1
+
+
+def test_running_collection_reports_title_and_progress(node, admin, beer):
+    node.resolved["title"] = node.collected["title"] = "文章标题"
+    node.job.update(status="running", stage="resolve", progress=.2)
+    with managed() as client:
+        run = start(client, beer, approve(client, admin, beer))
+        status = until(client, beer, run, lambda r: r.get("progress"))
+        assert (status["step"], status["stage"], status["progress"], status["title"]) == (
+            "collect", "resolve", .2, "文章标题")

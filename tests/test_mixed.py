@@ -559,3 +559,18 @@ def test_drained_voice_completes_only_original_video_after_default_switch(
         rows = client.get(ADMIN, headers=bearer(admin)).json()["connections"]
         [old] = [item for item in rows if item["node"] == "beebox_drain"]
         assert old["bound_jobs"] == 0 and old["waiting"] == int(deny_read)
+
+
+def test_branches_report_their_own_progress_and_share_one_title(content, voice, admin, beer):
+    video(content, voice, "mixed")
+    content.resolved["title"] = "组图 https://video.twimg.com/v.mp4?signature=private"
+    content.job.update(status="running", stage="download", progress=.5)
+    voice.status, voice.job_fields = "running", {"stage": "transcribe", "progress": .6}
+    with managed() as client:
+        run = start(client, admin, beer, X_URL)
+        status = until(client, beer, run, lambda r: all(
+            r.get("branches", {}).get(name, {}).get("progress") for name in ("article", "video")))
+        graphic, speech = status["branches"]["article"], status["branches"]["video"]
+        assert (graphic["stage"], graphic["progress"]) == ("download", .5)
+        assert (speech["stage"], speech["progress"]) == ("transcribe", .6)
+        assert status["title"] == "组图" and "title" not in graphic and "title" not in speech

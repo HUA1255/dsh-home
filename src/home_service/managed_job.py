@@ -9,7 +9,7 @@ import time
 import httpx
 from fastapi.concurrency import run_in_threadpool
 
-from . import article, node_access, registry
+from . import article, node_access, node_progress, registry
 from .inbox_files import Rejected
 
 ACTIVE = ("queued", "dispatching", "running")
@@ -96,7 +96,7 @@ class NodeJob:
                 result[key] = task[key]
         if result["status"] in ("queued", "running"):
             result["poll_after_seconds"] = 3
-        return result
+        return result | node_progress.view(db, row["run_id"], task["attempt"], result["status"])
 
     def control(self, db, inbox, row, retry):
         task = current(db, row)
@@ -216,6 +216,7 @@ class NodeJob:
                 await run_in_threadpool(self.record, inbox, row, "running", job_id=job["id"])
                 return
             if job["status"] in ("queued", "running"):
+                await run_in_threadpool(node_progress.note, inbox, row, job)
                 await run_in_threadpool(self.record, inbox, row, "running", delay=3)
             elif job["status"] == "failed":
                 await run_in_threadpool(self.record, inbox, row, "failed", reason=self.failure(job),

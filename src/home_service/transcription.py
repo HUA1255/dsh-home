@@ -9,7 +9,7 @@ import uuid
 import httpx
 from fastapi.concurrency import run_in_threadpool
 
-from . import article, minutes, node_access, operations, registry, voice_node
+from . import article, minutes, node_access, node_progress, operations, registry, voice_node
 from .identity import current_device, parse_device_targets
 from .inbox_files import Rejected
 
@@ -74,7 +74,7 @@ def progress(db, row):
         receipt["reason"] = attempt["reason"]
     if receipt["status"] in ("queued", "running"):
         receipt["poll_after_seconds"] = 3
-    return receipt
+    return receipt | node_progress.view(db, row["run_id"], attempt["attempt"], receipt["status"])
 
 
 def outputs(db, run_id):
@@ -250,6 +250,7 @@ async def process(inbox, row):
             return
         job = await voice_node.read_job(client, row)
         if job.status == "running":
+            await run_in_threadpool(node_progress.note, inbox, row, job.job)
             await run_in_threadpool(record, inbox, row, "running", delay=3)
         elif job.status == "failed":
             await run_in_threadpool(record, inbox, row, "failed", reason="transcription_failed",

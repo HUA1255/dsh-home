@@ -6,7 +6,7 @@ import time
 
 from fastapi.concurrency import run_in_threadpool
 
-from . import node_access
+from . import node_access, node_progress
 from .inbox_files import Rejected
 from .registry import MEDIA_FORMATS, DestinationChanged, Unverified, check_read
 
@@ -113,6 +113,7 @@ async def process(inbox, row, slot):
 
         match job["status"]:
             case "queued" | "running":
+                await run_in_threadpool(node_progress.note, inbox, row, job)
                 await run_in_threadpool(transcription.record, inbox, row, "running", delay=3)
             case "failed":
                 await run_in_threadpool(transcription.record, inbox, row, "failed", reason="summary_failed",

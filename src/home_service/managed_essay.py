@@ -12,7 +12,7 @@ import httpx
 from fastapi.concurrency import run_in_threadpool
 from pydantic import AnyHttpUrl, BaseModel
 
-from . import article, node_access, registry
+from . import article, node_access, node_progress, registry
 from .inbox_files import Rejected
 
 VERSION = 1
@@ -117,7 +117,7 @@ def progress(db, row):
             result["previous_reason"] = task["previous_reason"]
     if result["status"] in ("queued", "running"):
         result["poll_after_seconds"] = 3
-    return result
+    return result | node_progress.view(db, row["run_id"], task["attempt"], result["status"])
 
 
 def due(inbox):
@@ -342,6 +342,7 @@ async def process(inbox, row):
             files = {**files, PRIMARY: text.encode(), **pictures}
             await run_in_threadpool(record, inbox, row, "succeeded", files=files, media=media)
         else:
+            await run_in_threadpool(node_progress.note, inbox, row, job)
             await run_in_threadpool(record, inbox, row, "running", delay=3)
 
 
