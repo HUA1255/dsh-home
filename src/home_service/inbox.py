@@ -622,6 +622,7 @@ async def lifespan(app):
         task = group.create_task(sweep())
         worker = group.create_task(transcription.serve(app.state.inbox))
         rechecks = group.create_task(recovery.serve(app.state.inbox))
+        daily = group.create_task(app.state.inbox.daily_essays.serve())
         workers = [group.create_task(module.serve(app.state.inbox))
                    for name, module in operations.BUILTINS.items() if name != "meeting.minutes"]
         try:
@@ -631,6 +632,7 @@ async def lifespan(app):
             task.cancel()
             worker.cancel()
             rechecks.cancel()
+            daily.cancel()
             for other in workers:
                 other.cancel()
             registry.cancel()
